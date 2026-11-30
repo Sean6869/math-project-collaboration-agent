@@ -378,7 +378,7 @@ window.MPT_CLASSROOM=function(C){
   if(id.startsWith('student-')&&!document.querySelector('.main > .page-head a[href="ai.html"]'))appendPageAction('<a class="btn" href="ai.html">问问迈谱助手</a>');
   if(id==='student-ai'){
    const free=s.freeAi||{},used=Number(free.usage||0),quota=Number(s.freeAiQuota||30);document.querySelector('.page-head')?.insertAdjacentHTML('afterend',`<div class="toolbar">总额度 ${quota} · 已使用 ${used} · 剩余 ${Math.max(0,quota-used)}</div>`);
-   const composer=document.querySelector('.ai-composer');if(composer&&!$('aiBoundaries'))composer.insertAdjacentHTML('beforebegin',`<div id="aiBoundaries" class="toolbar">${['帮我读懂这个条件','检查我的式子有没有漏掉单位','提醒我下一步该想什么'].map(t=>`<button class="btn sm" type="button" data-safe-question="${t}">${t}</button>`).join('')}</div>`);
+   const composer=document.querySelector('.ai-composer');if(composer&&!$('aiBoundaries'))composer.insertAdjacentHTML('beforebegin',`<div id="aiBoundaries" class="toolbar">${(new URLSearchParams(location.search).get('assistant')==='interdisciplinary'?s.interdisciplinarySuggestions:['帮我读懂这个条件','检查我的式子有没有漏掉单位','提醒我下一步该想什么']).map(t=>`<button class="btn sm" type="button" data-safe-question="${esc(t)}">${esc(t)}</button>`).join('')}</div>`);
    const params=new URLSearchParams(location.search);if(params.has('prompt')){$('aiPrompt').value=[params.get('field')?'当前填写项：'+(s.fieldCatalog?.find(item=>item.id===params.get('field'))?.title||params.get('field')):'',params.get('prompt')].filter(Boolean).join('\n')}
    document.querySelectorAll('[data-safe-question]').forEach(b=>b.onclick=()=>{$('aiPrompt').value=b.dataset.safeQuestion;$('aiPrompt').focus()});
    if(!s.freeAiEnabled||!s.aiOpen){$('sendAi')?.setAttribute('disabled','');if($('aiPrompt'))$('aiPrompt').placeholder='请向老师求助'}

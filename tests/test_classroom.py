@@ -155,6 +155,91 @@ class ClassroomTest(unittest.TestCase):
         state = self.state(self.teacher)
         self.assertTrue(any(x['status'] == 'returned' for x in state['aiCalls']))
 
+    def test_interdisciplinary_conversations_and_saved_resources_are_scoped(self):
+        def answer(state, group, prompt, history):
+            state['_aiSources'] = ['纸张实验记录.md']
+            return '比较折叠与平铺两种结构，再记录观察。', 1, 'ok', 'test'
+        with mock.patch.object(app, 'ark_free_chat', side_effect=answer):
+            status, cross = self.req(self.student, '/api/ai/chat', {
+                'assistant': 'interdisciplinary', 'prompt': '纸张为什么能承重？', 'newConversation': True})
+            self.assertEqual(status, 200)
+            status, math = self.req(self.student, '/api/ai/chat', {'prompt': '检查单位'})
+            self.assertEqual(status, 200)
+            self.assertNotEqual(cross['conversationId'], math['conversationId'])
+            wrong = {'assistant': 'math', 'prompt': '继续', 'conversationId': cross['conversationId']}
+            self.assertEqual(self.req(self.student, '/api/ai/chat', wrong)[0], 400)
+            peer = self.login(2)
+            wrong['assistant'] = 'interdisciplinary'
+            self.assertEqual(self.req(peer, '/api/ai/chat', wrong)[0], 400)
+        save = {'conversationId': cross['conversationId'], 'messageIndex': 1, 'content': '本组准备先对比折叠纸和平纸。'}
+        self.assertEqual(self.req(peer, '/api/ai/save', save)[0], 400)
+        self.assertEqual(self.req(self.student, '/api/ai/save', dict(save, messageIndex=0))[0], 400)
+        self.assertEqual(self.req(self.student, '/api/ai/save', save)[0], 200)
+        save['content'] = '修改后先保持纸张大小一致，再比较结构。'
+        self.assertEqual(self.req(self.student, '/api/ai/save', save)[0], 200)
+        state = self.state()
+        self.assertEqual(state['freeAi']['usage'], 2)
+        resources = state['workspace']['resources']
+        self.assertEqual(len(resources), 1)
+        self.assertEqual(resources[0]['content'], save['content'])
+        self.assertEqual(resources[0]['sources'], ['纸张实验记录.md'])
+        self.assertNotIn('resources', self.state(peer)['workspace'])
+        # Existing teacher controls and the shared quota apply to the new assistant.
+        self.assertEqual(self.command('ai-access', {'group': 1, 'enabled': False})[0], 200)
+        self.assertEqual(self.req(self.student, '/api/ai/chat', {
+            'assistant': 'interdisciplinary', 'prompt': '继续'})[0], 409)
+
+    def test_interdisciplinary_retrieval_excludes_unrelated_and_private_materials(self):
+        with app.database() as db:
+            for ident, title, text, owner, group, project in (
+                ('own', '本组纸张实验.md', '纸张承重与折叠结构有关。', 'student', 1, ''),
+                ('peer', '其他组纸张实验.md', '纸张承重其他组私密记录', 'student', 2, ''),
+                ('other', '另一项目纸张实验.md', '纸张承重其他项目私密记录', 'student', 1, 'other-project'),
+                ('math', '几何教材.md', '三角形内角和是一百八十度。', 'builtin-knowledge', None, ''),
+            ):
+                db.execute('INSERT INTO files(id,original_name,stored_name,mime,size,extracted_text,uploaded_at,uploaded_by,group_no,project_id) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                           (ident, title, ident, 'text/markdown', len(text), text, app.utc_now(), owner, group, project))
+        state = self.state()
+        state['_assistant'] = 'interdisciplinary'
+        messages = app.ark_free_messages(state, 1, '纸张承重', [])
+        context = json.loads(messages[1]['content'].split('\n', 1)[1])
+        self.assertEqual(context['sources'], ['本组纸张实验.md'])
+        self.assertNotIn('私密记录', json.dumps(messages, ensure_ascii=False))
+        self.assertNotIn('几何教材', json.dumps(messages, ensure_ascii=False))
+        self.assertEqual(app.knowledge_context(state, '印刷术', include_project=False), ('', []))
+        self.assertEqual(messages[0]['content'], app.interdisciplinary.SYSTEM_PROMPT)
+        self.assertEqual(app.ark_document_request(state, 1, '纸张承重', [], False), (None, []))
+
+    def test_interdisciplinary_context_changes_with_project_and_stage(self):
+        state = self.state()
+        state.update(project='校园读书节', currentStage=2, teacherConfig={'workflow': {'2.0': {'name': '理解阅读任务'}}},
+                     currentLesson={'projectInfo': {'grade': '四年级', 'drivingQuestion': '怎样推广阅读？', 'projectSummary': '校园阅读推广'}})
+        a = app.interdisciplinary.project_context(state, '四年级')
+        self.assertEqual(a['driving_question'], '怎样推广阅读？')
+        self.assertEqual(a['current_stage_name'], '任务理解')
+        self.assertIn('2.0', a['current_tasks'])
+        first = app.interdisciplinary.suggestions(state)
+        state.update(project='校园环保', currentStage=4, currentLesson=None)
+        b = app.interdisciplinary.project_context(state, '')
+        self.assertEqual(b['project_name'], '校园环保')
+        self.assertEqual(b['current_stage_name'], '协作探究')
+        self.assertEqual(b['driving_question'], '')
+        self.assertNotEqual(first, app.interdisciplinary.suggestions(state))
+
+    def test_interdisciplinary_stream_preserves_role_and_emits_deltas(self):
+        def upstream(state, group, prompt, history, on_delta):
+            self.assertEqual(state['_assistant'], 'interdisciplinary')
+            on_delta('先观察纸张的结构。')
+            return '先观察纸张的结构。', 1, 'ok', 'test'
+        request = urllib.request.Request(self.base + '/api/ai/chat/stream', data=json.dumps({
+            'assistant': 'interdisciplinary', 'prompt': '纸张为什么能承重？'}).encode(),
+            headers={'Content-Type': 'application/json'})
+        with mock.patch.object(app, 'ark_free_chat_stream', side_effect=upstream):
+            with self.student.open(request) as response:
+                events = [json.loads(line[6:]) for line in response.read().decode().splitlines() if line.startswith('data: ')]
+        self.assertEqual([item['type'] for item in events], ['start', 'delta', 'done'])
+        self.assertEqual(self.state()['freeAi']['conversations'][0]['assistant'], 'interdisciplinary')
+
     def test_hints_project_level_quota_and_retry_idempotent(self):
         reply = ('先检查一个单位是否与题目一致？', 1, 'ok')
         with mock.patch.object(app, 'ark_hint', return_value=reply) as upstream:
@@ -254,7 +339,7 @@ class ClassroomTest(unittest.TestCase):
         with self.teacher.open(self.base + '/api/export?format=xlsx') as response:
             self.assertIn('spreadsheetml', response.headers['Content-Type'])
             sheet = load_workbook(io.BytesIO(response.read())).active
-            self.assertEqual([cell.value for cell in sheet[1]], ['编号', '时间', '小组', '阶段', '事件类型', '内容'])
+            self.assertEqual([cell.value for cell in sheet[1]], ['event_id', 'request_id', '时间', '匿名小组', '阶段', '事件类型', '内容'])
         self.assertEqual(self.req(self.student, '/api/export/conversations')[0], 403)
 
     def test_class_advance_moves_lagging_groups_without_rewinding_ahead(self):
