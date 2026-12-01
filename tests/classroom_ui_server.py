@@ -26,6 +26,10 @@ with tempfile.TemporaryDirectory(prefix='classroom-ui-') as folder:
         db.execute('INSERT INTO projects VALUES(?,?,?,?)', ('ui-project', '小小采购员', app.utc_now(), 1))
     app.PROJECT_CONTEXT.set('ui-project')
     app.state_put('class', {'project': '小小采购员', 'currentStage': 5, 'groupCount': 3, 'aiOpen': True, 'teacherConfig': {'mathTopic': '用数据选择方案', 'staticHints': ['检查数量与单位']}})
+    if '--large-state' in sys.argv:
+        state = app.state_get('class')
+        state.update(currentStage=1, teacherConfig={'standard': '项目目标与评价标准。' * 4000})
+        app.state_put('class', state)
     for n in range(1, 4):
         app.state_put(f'group:{n}', {'groupId': n, 'members': ['同学甲', '同学乙', '同学丙', '同学丁'], 'membersLocked': True,
             'roles': ['建模者', '质疑者', '记录者', '解释者'], 'roleRound': 1,
