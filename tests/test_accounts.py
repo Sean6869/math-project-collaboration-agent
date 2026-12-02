@@ -64,6 +64,33 @@ class AccountsTest(unittest.TestCase):
         state=app.state_get('class');state.update(published=True,currentStage=5);app.state_put('class',state)
         app.state_put('group:1',{'workspace':{'problem':text}});app.PROJECT_CONTEXT.reset(token)
 
+    def test_class_names_normalize_without_changing_complete_names(self):
+        cases = [('4', '4班'), (' ４ ', '4班'), ('4 班', '4班'), ('四', '四班'),
+                 ('四班', '四班'), ('初二（4）班', '初二（4）班'), ('实验班', '实验班'), ('  ', '')]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(accounts.normalize_class_name(value), expected)
+
+    def test_project_class_name_is_stored_canonically_and_legacy_class_is_reused(self):
+        body = {'action': 'create', 'name': '班级输入测试', 'school': '测试学校',
+                'grade': '八年级', 'className': ' ４ ', 'groupCount': 3}
+        status, created = self.req(self.admin, '/api/projects', body)
+        self.assertEqual(status, 201, created)
+        with app.database() as db:
+            cid = db.execute('SELECT class_id FROM project_classes WHERE project_id=?', (created['projectId'],)).fetchone()[0]
+            self.assertEqual(db.execute('SELECT name FROM school_classes WHERE id=?', (cid,)).fetchone()[0], '4班')
+            # Existing installations may still contain the old numeric class name.
+            db.execute("UPDATE school_classes SET name='4' WHERE id=?", (cid,))
+        self.assertEqual(self.req(self.admin, '/api/session')[1]['className'], '4班')
+        self.assertEqual(self.req(self.admin, '/api/state')[1]['state']['className'], '4班')
+        self.assertEqual(self.req(self.admin, '/api/projects')[1]['projects'][0]['className'], '4班')
+        status, second = self.req(self.admin, '/api/projects', dict(body, name='同班第二个项目', className='4班'))
+        self.assertEqual(status, 201, second)
+        with app.database() as db:
+            reused = db.execute('SELECT class_id FROM project_classes WHERE project_id=?', (second['projectId'],)).fetchone()[0]
+        self.assertEqual(reused, cid)
+        self.assertEqual(self.req(self.admin, '/api/projects', dict(body, className='   '))[0], 400)
+
     def test_student_code_login_does_not_require_class_context(self):
         first=self.student();self.assertEqual(self.req(first,'/api/session')[1]['classId'],'default')
         _,cid,_=self.teacher_class()

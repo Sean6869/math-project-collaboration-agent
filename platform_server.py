@@ -827,7 +827,7 @@ def merged_state(group_no: int, monitoring: bool = True) -> dict:
     bound = accounts.active_class(sys.modules[__name__])
     if bound:
         value['classId'] = bound['id']
-        value['className'] = bound['name']
+        value['className'] = accounts.normalize_class_name(bound['name'])
         value['groupCount'] = bound['group_count']
         grade = grade_from_text(bound['name'])
         if grade: value['classGrade'] = grade
@@ -926,7 +926,7 @@ def session_from_cookie(raw_cookie: str | None) -> dict | None:
     if row["project_id"] and row["project_name"]:
         project_label = f"{str(row['project_created_at'])[:10]} - {row['project_name']}"
     return {
-        "role": row["role"], "groupId": row["group_no"], "classId": row["class_id"], "className": classroom_row["name"] if classroom_row else "",
+        "role": row["role"], "groupId": row["group_no"], "classId": row["class_id"], "className": accounts.normalize_class_name(classroom_row["name"]) if classroom_row else "",
         "teacherId": row["teacher_id"],
         "username": teacher["username"] if teacher else None,
         "isAdmin": bool(teacher and teacher["is_admin"]),
@@ -2332,8 +2332,6 @@ class Handler(SimpleHTTPRequestHandler):
             # Desmos v1.12 contains generated Function/eval code. Scope unsafe-eval
             # to the two calculator pages instead of weakening the whole site.
             content_policy = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.desmos.com https://*.desmos.com; style-src 'self' 'unsafe-inline' https://www.desmos.com https://*.desmos.com; font-src 'self' data: https://www.desmos.com https://*.desmos.com; img-src 'self' data: blob: https://www.desmos.com https://*.desmos.com; connect-src 'self' https://www.desmos.com https://*.desmos.com; worker-src 'self' blob:"
-            if path == "/student/math-tools.html":
-                content_policy += "; frame-src https://qilingtools.com"
         elif visualization:
             # The vendored tools are self-contained. Blocking remote font calls
             # removes a slow third-party dependency on school/mobile networks.
@@ -2497,7 +2495,7 @@ class Handler(SimpleHTTPRequestHandler):
                 rows = [row for row in rows if accounts.can_project(sys.modules[__name__], session, row['id'])]
                 self.json_response({
                     "projects": [{**classroom.project_metadata(sys.modules[__name__], row["id"]), "id": row["id"], "name": row["name"], "createdAt": row["created_at"],
-                                  "school": row["school"] or "", "grade": row["grade"] or "", "className": row["class_name"] or "",
+                                  "school": row["school"] or "", "grade": row["grade"] or "", "className": accounts.normalize_class_name(row["class_name"] or ""),
                                   "groupCount": row["group_count"] or 0,
                                   **({"teacherUsername": row["teacher_username"] or "未知"} if session.get("isAdmin") else {}),
                                   "canDelete": session["role"] == "teacher" and (bool(session.get("isAdmin")) or row["created_by"] == session.get("teacherId")),
@@ -3175,7 +3173,7 @@ class Handler(SimpleHTTPRequestHandler):
                 current_class = db.execute("SELECT * FROM school_classes WHERE id=?", (session.get("classId"),)).fetchone()
                 school = re.sub(r"\s+", " ", str(body.get("school", "")).strip()) or (current_class["school"] if current_class else "") or "未填写学校"
                 grade = re.sub(r"\s+", " ", str(body.get("grade", "")).strip()) or (current_class["grade"] if current_class else "") or "未填写年级"
-                class_name = re.sub(r"\s+", " ", str(body.get("className", "")).strip()) or (current_class["name"] if current_class else "") or "默认班级"
+                class_name = accounts.normalize_class_name(str(body.get("className", current_class["name"] if current_class else "默认班级")))
                 if not 1 <= len(school) <= 80:
                     raise ValueError("请填写1—80字的学校名称")
                 if not 1 <= len(grade) <= 30:
@@ -3188,10 +3186,12 @@ class Handler(SimpleHTTPRequestHandler):
                 # new project metadata: keep the session's current class. The
                 # browser form always supplies all three fields, so normal
                 # teacher-created projects still bind to their explicit class.
-                classroom_row = current_class if current_class and not metadata_supplied else db.execute(
-                    "SELECT * FROM school_classes WHERE teacher_id=? AND school=? AND grade=? AND name=? ORDER BY created_at,id LIMIT 1",
-                    (session.get("teacherId"), school, grade, class_name),
-                ).fetchone()
+                classroom_row = current_class if current_class and not metadata_supplied else next((
+                    row for row in db.execute(
+                        "SELECT * FROM school_classes WHERE teacher_id=? AND school=? AND grade=? ORDER BY created_at,id",
+                        (session.get("teacherId"), school, grade),
+                    ).fetchall() if accounts.normalize_class_name(row['name']) == class_name
+                ), None)
                 if classroom_row:
                     class_id = classroom_row["id"]
                     project_group_count = classroom_row["group_count"]

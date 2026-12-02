@@ -475,7 +475,7 @@ def publish(app, body, owner=None):
             db.execute('UPDATE projects SET name=? WHERE id=?', (project_name, selected_project))
         state['_revision'] = int(state.get('_revision', 0)) + 1
         state['published'] = True
-        state.update(project=project_name, className=class_name.strip(), projectType=info['projectType'], projectHours=f"{len(plan['lessons'])}课时")
+        state.update(project=project_name, className=app.accounts.normalize_class_name(class_name), projectType=info['projectType'], projectHours=f"{len(plan['lessons'])}课时")
         grade = app.class_code_grade() or app.grade_from_text(class_name)
         if grade:
             state['classGrade'] = grade

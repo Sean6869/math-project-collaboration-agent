@@ -10,6 +10,7 @@ import secrets
 import shutil
 import sqlite3
 import time
+import unicodedata
 
 CLASS_CONTEXT = contextvars.ContextVar('mpt_class_id', default='')
 
@@ -137,7 +138,8 @@ def active_class(app):
 def classes_for(app, session=None):
     with app.database() as db:
         rows = db.execute('SELECT c.*,t.username AS teacher_name FROM school_classes c JOIN teachers t ON t.id=c.teacher_id ORDER BY c.created_at,c.id').fetchall()
-    return [dict(row) for row in rows if not session or session.get('isAdmin') or row['teacher_id']==session.get('teacherId')]
+    return [dict(row, name=normalize_class_name(row['name'])) for row in rows
+            if not session or session.get('isAdmin') or row['teacher_id']==session.get('teacherId')]
 
 
 def can_project(app, session, project_id):
@@ -163,7 +165,7 @@ def create_admin(app, username, password, count=3, class_name='默认班级'):
         db.execute('INSERT INTO teachers(username,password_hash,created_at,is_admin,student_login_code,school,grade) VALUES(?,?,?,?,?,?,?)', (username.strip(), app.password_hash(password), app.utc_now(), 1, code, '', ''))
         teacher = db.execute('SELECT id FROM teachers').fetchone()[0]
         db.execute('INSERT INTO teacher_passwords VALUES(?,?)', (teacher, encrypted))
-        db.execute('INSERT INTO school_classes(id,name,teacher_id,group_count,created_at) VALUES(?,?,?,?,?)', ('default', class_name.strip() or '默认班级', teacher, count, app.utc_now()))
+        db.execute('INSERT INTO school_classes(id,name,teacher_id,group_count,created_at) VALUES(?,?,?,?,?)', ('default', normalize_class_name(class_name) or '默认班级', teacher, count, app.utc_now()))
         db.executemany('INSERT INTO class_groups VALUES(?,?,?)', [('default', n, f'{n:02}') for n in range(1,count+1)])
         db.execute("INSERT OR REPLACE INTO settings VALUES('class_accounts_v1','1')")
     app.state_put('class', {'groupCount':count})
@@ -229,6 +231,13 @@ def validate_teacher(username, password=None):
         raise ValueError('教师账号需为3—40个字符')
     if password is not None and not 8 <= len(password) <= 128:
         raise ValueError('教师密码需为8—128位')
+
+
+def normalize_class_name(value):
+    name = re.sub(r'\s+', ' ', value.strip())
+    number = re.fullmatch(r'(?:第\s*)?([0-9零〇一二三四五六七八九十百两]+)\s*(?:班)?',
+                          unicodedata.normalize('NFKC', name))
+    return f'{number[1]}班' if number else name
 
 
 def valid_count(value):
@@ -415,7 +424,7 @@ def route(app, handler, method, path):
             except InvalidToken as error:raise ValueError('密码保存密钥不匹配，请重新设置密码') from error
             handler.json_response({'password':password})
         elif action=='class_save':
-            cid=str(body.get('classId') or secrets.token_hex(12));name=str(body.get('name','')).strip();school=str(body.get('school','')).strip();grade=str(body.get('grade','')).strip();tid=int(body.get('teacherId') or 0);count=valid_count(body.get('groupCount'))
+            cid=str(body.get('classId') or secrets.token_hex(12));name=normalize_class_name(str(body.get('name','')));school=str(body.get('school','')).strip();grade=str(body.get('grade','')).strip();tid=int(body.get('teacherId') or 0);count=valid_count(body.get('groupCount'))
             if not 1<=len(name)<=60:raise ValueError('班级名称需为1—60字')
             if len(school)>80:raise ValueError('学校名称不能超过80字')
             if len(grade)>30:raise ValueError('年级不能超过30字')
