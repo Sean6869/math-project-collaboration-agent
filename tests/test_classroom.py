@@ -374,7 +374,10 @@ class ClassroomTest(unittest.TestCase):
             with self.student.open(request) as response:
                 text = response.read().decode()
         self.assertIn('方案A最好', text)
-        self.assertNotIn('"type":"delta"', text)
+        events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith('data: ')]
+        self.assertEqual([item['type'] for item in events], ['start', 'delta', 'done'])
+        self.assertEqual(events[-1]['state']['freeAi']['usage'], 1)
+        self.assertEqual(events[-1]['state']['freeAi']['conversations'][0]['id'], events[-1]['conversationId'])
 
     def test_slow_hint_does_not_block_saves_or_overwrite_student_work(self):
         entered, release = threading.Event(), threading.Event()

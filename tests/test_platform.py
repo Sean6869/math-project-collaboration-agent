@@ -918,6 +918,31 @@ class PlatformTest(unittest.TestCase):
         self.assertNotIn("仅有旧记录.pdf", removed["state"]["teacherConfig"]["knowledge"])
         app.state_put("group:2", original_group_state)
 
+    def test_document_stream_finishes_on_completed_event(self):
+        class Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                for event in ({'type': 'response.output_text.delta', 'delta': '先核对单位。'},
+                              {'type': 'response.completed'}):
+                    yield ('data: ' + json.dumps(event) + '\n').encode()
+                    yield b'\n'
+                raise AssertionError('Completed response must not wait for the upstream connection to close')
+
+        request = urllib.request.Request(app.ARK_RESPONSES_URL, data=json.dumps({'model': app.ARK_TEXT_MODEL}).encode())
+        received = []
+        with mock.patch.dict(os.environ, {'ARK_API_KEY': 'test-key'}), \
+             mock.patch.object(app, 'ark_document_request', return_value=(request, ['教材.pdf'])), \
+             mock.patch.object(app.urllib.request, 'urlopen', return_value=Stream()):
+            answer, _, status, _ = app.ark_free_chat_stream({}, 1, '解释任务', [], received.append)
+        self.assertEqual(answer, '先核对单位。')
+        self.assertEqual(received, ['先核对单位。'])
+        self.assertEqual(status, 'ok')
+
     def test_free_ai_stream_uses_ark_sse_and_configured_timeout(self):
         class FakeStreamResponse:
             def __init__(self, lines):

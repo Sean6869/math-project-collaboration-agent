@@ -1973,6 +1973,8 @@ def ark_free_chat_stream(
                     break
                 body = json.loads(raw_event)
                 if sources:
+                    if body.get("type") == "response.completed":
+                        break
                     if body.get("type") == "response.output_text.delta" and body.get("delta"):
                         text = str(body["delta"])
                         answer_parts.append(text)
@@ -3572,6 +3574,7 @@ class Handler(SimpleHTTPRequestHandler):
         response = {
             "ok": True, "answer": answer, "intent": intent, "source": "ark", "model": model,
             "conversationId": conversation["id"], "usage": workspace["usage"], "quota": context["quota"],
+            "state": merged_state(context["group"], monitoring=False),
         }
         if file_metadata:
             response["file"] = file_metadata
@@ -3700,8 +3703,7 @@ class Handler(SimpleHTTPRequestHandler):
                 answer, latency, status, model = ark_free_chat_stream(
                     context["state"], context["group"], context["prompt"],
                     context["conversation"]["messages"],
-                    lambda delta: self.sse_event({'type': 'delta', 'content': delta})
-                    if context['state'].get('_assistant') == 'interdisciplinary' else None,
+                    lambda delta: self.sse_event({'type': 'delta', 'content': delta}),
                 )
                 if not answer:
                     raise self.free_ai_failure(context, model, latency, status)

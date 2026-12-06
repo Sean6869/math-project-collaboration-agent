@@ -278,9 +278,42 @@ function renderFreeAi(){
  const input=document.querySelector('#aiPrompt'),button=document.querySelector('#sendAi'),conversation=document.querySelector('#aiConversation');if(conversation)conversation.scrollTop=conversation.scrollHeight;
  const addLiveMessage=(role,content)=>{conversation.querySelector('.ai-chat-empty')?.remove();const node=document.createElement('div');node.className=`ai-message ${role} ai-live`;node.innerHTML=`<div class="ai-message-meta"><b>${role==='user'?'本组':name}</b><span>${esc(now())}</span></div><div class="ai-message-body">${role==='user'?esc(content).replace(/\n/g,'<br>'):renderAiText(content)}</div>`;conversation.appendChild(node);conversation.scrollTop=conversation.scrollHeight;return node.querySelector('.ai-message-body')};
  const photos=window.MPT_IMAGE_CHAT?.mount({api,modal,toast,upload:uploadEvidenceFiles,input});
- const streamChat=async(prompt,imageFileIds=[])=>{const response=await fetch('/api/ai/chat/stream',{credentials:'same-origin',headers:{'Content-Type':'application/json'},method:'POST',body:JSON.stringify({prompt,imageFileIds,assistant,conversationId:active?.id||'',newConversation:!active})});if(!response.ok){let data=null;try{data=await response.json()}catch(_){ }throw new Error((data&&data.error)||`请求失败（${response.status}）`)}if(!response.body)throw new Error('浏览器不支持逐步显示回答');const reader=response.body.getReader(),decoder=new TextDecoder(),assistantBody=addLiveMessage('assistant','正在思考…');assistantBody.classList.add('is-streaming');assistantBody.setAttribute('aria-live','polite');let buffer='',answer='',result=null,error=null,renderPending=false;const renderAnswer=()=>{renderPending=false;assistantBody.innerHTML=renderAiText(answer);conversation.scrollTop=conversation.scrollHeight};const handle=raw=>{const data=raw.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trimStart()).join('\n');if(!data)return;const event=JSON.parse(data);if(event.type==='delta'){answer+=event.content||'';if(!renderPending){renderPending=true;requestAnimationFrame(renderAnswer)}}else if(event.type==='status'&&!answer){assistantBody.textContent=event.message||'正在思考…'}else if(event.type==='done'){result=event}else if(event.type==='error'){error=new Error(event.message||'回答服务暂时不可用')}};while(true){const part=await reader.read();buffer+=decoder.decode(part.value||new Uint8Array(),{stream:!part.done});let split;while((split=buffer.search(/\r?\n\r?\n/))>=0){const separator=buffer.slice(split).match(/^\r?\n\r?\n/)?.[0]||'\n\n';handle(buffer.slice(0,split));buffer=buffer.slice(split+separator.length)}if(part.done)break}if(buffer.trim())handle(buffer);if(renderPending)renderAnswer();assistantBody.classList.remove('is-streaming');if(error)throw error;if(!result)throw new Error('回答没有正常完成，请重试');return result};
+ const streamChat=async(prompt,imageFileIds=[])=>{
+  const response=await fetch('/api/ai/chat/stream',{credentials:'same-origin',headers:{'Content-Type':'application/json'},method:'POST',body:JSON.stringify({prompt,imageFileIds,assistant,conversationId:active?.id||'',newConversation:!active})});
+  if(!response.ok){let data=null;try{data=await response.json()}catch(_){}throw new Error((data&&data.error)||`请求失败（${response.status}）`)}
+  if(!response.body)throw new Error('浏览器不支持逐步显示回答');
+  const reader=response.body.getReader(),decoder=new TextDecoder(),assistantBody=addLiveMessage('assistant','正在思考…');
+  assistantBody.classList.add('is-streaming');assistantBody.setAttribute('aria-live','polite');
+  let buffer='',answer='',result=null,error=null,renderPending=false;
+  const renderAnswer=()=>{renderPending=false;assistantBody.innerHTML=renderAiText(answer);conversation.scrollTop=conversation.scrollHeight};
+  const handle=raw=>{
+   const data=raw.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trimStart()).join('\n');
+   if(!data)return;
+   const event=JSON.parse(data);
+   if(event.type==='delta'){answer+=event.content||'';if(!renderPending){renderPending=true;requestAnimationFrame(renderAnswer)}}
+   else if(event.type==='status'&&!answer)assistantBody.textContent=event.message||'正在思考…';
+   else if(event.type==='done')result=event;
+   else if(event.type==='error')error=new Error(event.message||'回答服务暂时不可用');
+  };
+  try{
+   while(!result&&!error){
+    const part=await reader.read();buffer+=decoder.decode(part.value||new Uint8Array(),{stream:!part.done});
+    let split;
+    while(!result&&!error&&(split=buffer.search(/\r?\n\r?\n/))>=0){
+     const separator=buffer.slice(split).match(/^\r?\n\r?\n/)[0];
+     handle(buffer.slice(0,split));buffer=buffer.slice(split+separator.length);
+    }
+    if(part.done){if(buffer.trim()&&!result&&!error)handle(buffer);break}
+   }
+  }finally{reader.releaseLock()}
+  if(renderPending)renderAnswer();
+  assistantBody.classList.remove('is-streaming');
+  if(error)throw error;
+  if(!result)throw new Error('回答没有正常完成，请重试');
+  return result;
+ };
  let imageMode=false;const imageModeButton=document.querySelector('#aiImageMode');const setImageMode=enabled=>{imageMode=enabled;imageModeButton?.classList.toggle('active',enabled);if(enabled&&!input.value.trim().startsWith('生成图片：'))input.value=`生成图片：${input.value.trim()}`;if(!enabled&&input.value.trim().startsWith('生成图片：'))input.value=input.value.trim().slice(6).trimStart();input.focus()};imageModeButton?.addEventListener('click',()=>setImageMode(!imageMode));
- const send=async()=>{if(button.disabled||photos?.isBusy())return;const rawPrompt=input.value.trim();if(!rawPrompt&&!photos?.hasFiles()){toast('请先输入问题或选择图片');return}if(imageMode&&photos?.hasFiles()){toast('请退出图片生成后再发送图片');return}const prompt=imageMode&&!rawPrompt.startsWith('生成图片：')?`生成图片：${rawPrompt}`:rawPrompt;button.disabled=true;input.disabled=true;if(imageModeButton)imageModeButton.disabled=true;photos?.setBusy(true);button.textContent=imageMode?'正在生成…':'正在回答…';try{const imageFileIds=await photos?.upload()||[];addLiveMessage('user',prompt||'请帮我们读懂图片中的条件');const result=await streamChat(prompt,imageFileIds);clearDraft();toast(result.intent==='image'?'图片已生成':'迈谱助手已回复');await refreshState();history.replaceState(null,'',`${route}conversation=${encodeURIComponent(result.conversationId)}`);renderFreeAi()}catch(e){document.querySelectorAll('.ai-live').forEach(node=>node.remove());toast(e.message);button.disabled=false;input.disabled=false;if(imageModeButton)imageModeButton.disabled=false;photos?.setBusy(false);button.textContent='发送'}};
+ const send=async()=>{if(button.disabled||photos?.isBusy())return;const rawPrompt=input.value.trim();if(!rawPrompt&&!photos?.hasFiles()){toast('请先输入问题或选择图片');return}if(imageMode&&photos?.hasFiles()){toast('请退出图片生成后再发送图片');return}const prompt=imageMode&&!rawPrompt.startsWith('生成图片：')?`生成图片：${rawPrompt}`:rawPrompt;button.disabled=true;input.disabled=true;if(imageModeButton)imageModeButton.disabled=true;photos?.setBusy(true);button.textContent=imageMode?'正在生成…':'正在回答…';try{const imageFileIds=await photos?.upload()||[];addLiveMessage('user',prompt||'请帮我们读懂图片中的条件');const result=await streamChat(prompt,imageFileIds);acceptState(result.state);clearDraft();toast(result.intent==='image'?'图片已生成':'迈谱助手已回复');history.replaceState(null,'',`${route}conversation=${encodeURIComponent(result.conversationId)}`);renderFreeAi()}catch(e){document.querySelectorAll('.ai-live').forEach(node=>node.remove());toast(e.message);button.disabled=false;input.disabled=false;if(imageModeButton)imageModeButton.disabled=false;photos?.setBusy(false);button.textContent='发送'}};
  button?.addEventListener('click',send);input?.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();send()}});
 }
 function renderCompare(){
