@@ -2,6 +2,8 @@
 import http.cookiejar
 import json
 import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
 import threading
@@ -70,6 +72,71 @@ class AccountsTest(unittest.TestCase):
         for value, expected in cases:
             with self.subTest(value=value):
                 self.assertEqual(accounts.normalize_class_name(value), expected)
+
+    def test_registration_recovers_from_invalid_or_changed_environment_key(self):
+        from cryptography.fernet import Fernet
+        original = (app.DATA_DIR / 'account-encryption.key').read_bytes()
+        for index, configured in enumerate(('not-a-fernet-key', Fernet.generate_key().decode())):
+            with self.subTest(configured=index), mock.patch.dict(os.environ, {'MPT_ACCOUNT_ENCRYPTION_KEY': configured}):
+                username = f'recovered_teacher{index}'
+                code, data = self.req(self.client(), '/api/teacher/register', {'username': username, 'password': 'TeacherPassword#2026'})
+                self.assertEqual(code, 201, data)
+                self.assertEqual(self.manage({'action': 'teacher_password', 'teacherId': data['teacherId']})['password'], 'TeacherPassword#2026')
+                self.assertEqual(self.manage({'action': 'teacher_password', 'teacherId': 1})['password'], 'AdminPassword#2026')
+                self.assertEqual(self.req(self.client(), '/api/login', {'role': 'teacher', 'username': username, 'password': 'TeacherPassword#2026'})[0], 200)
+        self.assertEqual((app.DATA_DIR / 'account-encryption.key').read_bytes(), original)
+
+    def test_valid_environment_key_restores_missing_or_damaged_key_file(self):
+        path = app.DATA_DIR / 'account-encryption.key'
+        original = path.read_bytes()
+        for contents in (None, b'damaged-key'):
+            if contents is None:
+                path.unlink()
+            else:
+                path.write_bytes(contents)
+            with mock.patch.dict(os.environ, {'MPT_ACCOUNT_ENCRYPTION_KEY': original.decode()}):
+                self.assertEqual(self.manage({'action': 'teacher_password', 'teacherId': 1})['password'], 'AdminPassword#2026')
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_lost_key_does_not_replace_existing_encrypted_passwords(self):
+        path = app.DATA_DIR / 'account-encryption.key'
+        path.unlink()
+        with app.database() as db:
+            before = list(db.execute('SELECT * FROM teacher_passwords'))
+        with mock.patch.dict(os.environ, {'MPT_ACCOUNT_ENCRYPTION_KEY': 'invalid'}):
+            status, data = self.req(self.client(), '/api/teacher/register', {'username': 'new_teacher', 'password': 'TeacherPassword#2026'})
+            self.assertEqual(status, 400)
+            self.assertIn('恢复原', data['error'])
+            self.assertEqual(self.req(self.client(), '/api/login', {'role': 'teacher', 'username': 'admin_teacher', 'password': 'AdminPassword#2026'})[0], 200)
+        with app.database() as db:
+            self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM teacher_passwords')], [tuple(row) for row in before])
+            self.assertIsNone(db.execute("SELECT 1 FROM teachers WHERE username='new_teacher'").fetchone())
+        self.assertFalse(path.exists())
+
+    def test_first_key_creation_is_shared_by_concurrent_registrations(self):
+        with app.database() as db:
+            db.execute('DELETE FROM teacher_passwords')
+        (app.DATA_DIR / 'account-encryption.key').unlink()
+        with mock.patch.dict(os.environ, {'MPT_ACCOUNT_ENCRYPTION_KEY': 'invalid'}), ThreadPoolExecutor(max_workers=8) as pool:
+            ciphers = list(pool.map(lambda _: accounts.cipher(app), range(8)))
+        token = ciphers[0].encrypt(b'password')
+        for selected in ciphers:
+            self.assertEqual(selected.decrypt(token), b'password')
+
+    def test_database_errors_return_json_across_api_modules_and_methods(self):
+        for method, path in (('GET', '/api/state'), ('GET', '/api/admin/access'),
+                             ('GET', '/api/classroom/config'), ('GET', '/api/lesson-plan/current'),
+                             ('POST', '/api/teacher/register'), ('POST', '/api/login'),
+                             ('PUT', '/api/state'), ('DELETE', '/api/files/abcdef')):
+            with self.subTest(method=method, path=path), mock.patch.object(app, 'database', side_effect=sqlite3.OperationalError('database is locked')):
+                body = json.dumps({'username': 'new_teacher', 'password': 'TeacherPassword#2026'}).encode() if path == '/api/teacher/register' else b'{}'
+                request = urllib.request.Request(self.base + path, method=method, data=body if method in ('POST', 'PUT') else None, headers={'Content-Type': 'application/json'})
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.admin.open(request, timeout=5)
+                with caught.exception as response:
+                    self.assertEqual(response.code, 503)
+                    self.assertIn('application/json', response.headers['Content-Type'])
+                    self.assertIn('error', json.loads(response.read()))
 
     def test_project_class_name_is_stored_canonically_and_legacy_class_is_reused(self):
         body = {'action': 'create', 'name': '班级输入测试', 'school': '测试学校',

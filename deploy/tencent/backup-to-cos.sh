@@ -17,21 +17,23 @@ BACKUP_DIR="$(mktemp -d /tmp/maple-backup.XXXXXX)"
 trap 'rm -rf -- "${BACKUP_DIR}"' EXIT
 docker compose exec -T app python - <<'PY' > "${BACKUP_DIR}/platform.db"
 import os, sqlite3, sys, tempfile
+from contextlib import closing
 fd, backup_path = tempfile.mkstemp(suffix='.db')
 os.close(fd)
-source = sqlite3.connect('/app/data/platform.db')
 try:
-    target = sqlite3.connect(backup_path)
-    source.backup(target)
-    target.close()
-    source.close()
+    with closing(sqlite3.connect('/app/data/platform.db')) as source, closing(sqlite3.connect(backup_path)) as target:
+        source.backup(target)
     with open(backup_path, 'rb') as stream:
         sys.stdout.buffer.write(stream.read())
 finally:
-    source.close()
     if os.path.exists(backup_path):
         os.unlink(backup_path)
 PY
 docker compose cp app:/app/data/uploads "${BACKUP_DIR}/uploads"
+for entry in account-encryption.key knowledge; do
+  if docker compose exec -T app test -e "/app/data/${entry}"; then
+    docker compose cp "app:/app/data/${entry}" "${BACKUP_DIR}/${entry}"
+  fi
+done
 coscli sync "${BACKUP_DIR}/" "${COS_DESTINATION}" -r --snapshot-path=/var/lib/maple-cos-snapshot
 echo "COS 备份完成：${COS_DESTINATION}"

@@ -3,36 +3,59 @@ import contextvars
 from contextlib import closing
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
 import sqlite3
+import tempfile
+import threading
 import time
 import unicodedata
 
 CLASS_CONTEXT = contextvars.ContextVar('mpt_class_id', default='')
+KEY_LOCK = threading.Lock()
 
 
 def cipher(app):
-    from cryptography.fernet import Fernet
+    from cryptography.fernet import Fernet, InvalidToken
     path = app.DATA_DIR / 'account-encryption.key'
     configured = os.environ.get('MPT_ACCOUNT_ENCRYPTION_KEY', '').strip()
-    if configured:
-        return Fernet(configured.encode())
-    if not path.exists():
-        key = Fernet.generate_key()
-        try:
-            with path.open('xb') as output:
+    with KEY_LOCK:
+        stored = path.read_bytes().strip() if path.exists() else b''
+        with app.database() as db:
+            passwords = [row[0].encode() for row in db.execute('SELECT encrypted FROM teacher_passwords')]
+        for key in (configured.encode(), stored):
+            if not key:
+                continue
+            try:
+                selected = Fernet(key)
+                for password in passwords:
+                    selected.decrypt(password)
+            except (ValueError, InvalidToken):
+                continue
+            break
+        else:
+            if passwords:
+                raise ValueError('账号加密密钥无效或与已有密码不匹配，请管理员恢复原 MPT_ACCOUNT_ENCRYPTION_KEY 或 account-encryption.key；现有账号仍可登录')
+            key = Fernet.generate_key()
+            selected = Fernet(key)
+        # Keep a verified key in the persistent data volume. Atomic replacement
+        # prevents concurrent registrations from reading a partly written key.
+        if stored != key:
+            with tempfile.NamedTemporaryFile(dir=app.DATA_DIR, delete=False) as output:
+                temporary = Path(output.name)
                 output.write(key)
             try:
-                path.chmod(0o600)
-            except OSError:
-                pass
-        except FileExistsError:
-            pass
-    return Fernet(path.read_bytes().strip())
+                temporary.chmod(0o600)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        if configured and configured.encode() != key:
+            logging.warning('MPT_ACCOUNT_ENCRYPTION_KEY is invalid or mismatched; using the verified persistent account key')
+        return selected
 
 
 def initialize(app):
@@ -265,13 +288,14 @@ def register_teacher(app, body):
     username=str(body.get('username','')).strip()
     password=str(body.get('password',''))
     validate_teacher(username,password)
+    encrypted = cipher(app).encrypt(password.encode()).decode()
     with app.database() as db:
         if db.execute('SELECT 1 FROM teachers WHERE username=?',(username,)).fetchone(): raise ValueError('教师账号已存在，请更换账号')
         used={str(r[0]) for r in db.execute('SELECT student_login_code FROM teachers').fetchall() if r[0]}
         code=_new_student_code(used)
         row=db.execute('INSERT INTO teachers(username,password_hash,created_at,is_admin,student_login_code,school,grade) VALUES(?,?,?,?,?,?,?)',(username,app.password_hash(password),app.utc_now(),0,code,'',''))
         tid=row.lastrowid
-        db.execute('INSERT INTO teacher_passwords VALUES(?,?)',(tid,cipher(app).encrypt(password.encode()).decode()))
+        db.execute('INSERT INTO teacher_passwords VALUES(?,?)',(tid,encrypted))
     return {'teacherId':tid,'studentLoginCode':code}
 
 
@@ -389,7 +413,8 @@ def route(app, handler, method, path):
                     if not re.fullmatch(r'\d{4}',code):raise ValueError('学生登录码必须是4位数字')
                     if db.execute('SELECT 1 FROM teachers WHERE student_login_code=? AND id<>?',(code,session['teacherId'])).fetchone():raise ValueError('登录码已被占用，请更换')
                     db.execute('UPDATE teachers SET student_login_code=? WHERE id=?',(code,session['teacherId']))
-                    handler.json_response({'ok':True,'studentLoginCode':code});return True
+            if method=='POST':
+                handler.json_response({'ok':True,'studentLoginCode':code});return True
         if path=='/api/classes' and method=='GET':
             session=handler.current_session();rows=classes_for(app,session if session and session['role']=='teacher' else None)
             handler.json_response({'classes':[{'id':c['id'],'name':c['name'],'school':c['school'],'grade':c['grade'],'groupCount':c['group_count'],'teacherName':c['teacher_name']} for c in rows]});return True

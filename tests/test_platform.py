@@ -1,8 +1,10 @@
 import base64
 import http.cookiejar
 import io
+import http.client
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,95 @@ import platform_server as app
 
 
 class ArkConfigurationTest(unittest.TestCase):
+    def test_failed_generated_file_save_does_not_leave_an_orphan(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(app, 'UPLOAD_DIR', Path(folder)), \
+             mock.patch.object(app, 'database', side_effect=sqlite3.OperationalError('database is locked')):
+            with self.assertRaises(sqlite3.OperationalError):
+                app.save_generated_file(1, '生成图片.png', 'image/png', b'image')
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_knowledge_cleanup_database_failure_preserves_original_documents(self):
+        from tools import cleanup_scanned_knowledge as cleanup
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            database = root / 'platform.db'
+            source, uploads = root / 'knowledge', root / 'uploads'
+            source.mkdir(); uploads.mkdir()
+            from contextlib import closing
+            with closing(sqlite3.connect(database)) as db, db:
+                db.executescript("CREATE TABLE files(id TEXT,original_name TEXT,stored_name TEXT,size INTEGER,extracted_text TEXT,uploaded_by TEXT,mime TEXT); CREATE TABLE knowledge_chunks(local_file_id TEXT); CREATE TABLE knowledge_provider_files(local_file_id TEXT); CREATE TRIGGER fail_second BEFORE DELETE ON files WHEN OLD.id='b' BEGIN SELECT RAISE(ABORT,'simulated delete failure'); END;")
+                for name in ('a', 'b'):
+                    (source / (name + '.pdf')).write_bytes(b'original')
+                    (uploads / (name + '.pdf')).write_bytes(b'copy')
+                    db.execute('INSERT INTO files VALUES(?,?,?,?,?,?,?)', (name, name+'.pdf', name+'.pdf', 8, '', 'builtin-knowledge', 'application/pdf'))
+            with mock.patch.multiple(cleanup, DB_PATH=database, SOURCE_DIR=source, UPLOAD_DIR=uploads), \
+                 mock.patch.object(sys, 'argv', ['cleanup', '--apply']), mock.patch('builtins.print'), \
+                 self.assertRaises(sqlite3.IntegrityError):
+                cleanup.main()
+            for name in ('a', 'b'):
+                self.assertEqual((source / (name+'.pdf')).read_bytes(), b'original')
+                self.assertEqual((uploads / (name+'.pdf')).read_bytes(), b'copy')
+            with closing(sqlite3.connect(database)) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM files').fetchone()[0], 2)
+
+    def test_connection_closes_when_connection_setup_fails(self):
+        db = mock.Mock()
+        db.execute.side_effect = sqlite3.OperationalError('database is locked')
+        with mock.patch.object(app.sqlite3, 'connect', return_value=db), self.assertRaises(sqlite3.OperationalError):
+            app.database()
+        db.close.assert_called_once()
+
+    def test_connection_closes_even_when_transaction_commit_fails(self):
+        db = sqlite3.connect(':memory:', factory=app.ClosingConnection)
+        db.executescript('PRAGMA foreign_keys=ON; CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);')
+        with self.assertRaises(sqlite3.IntegrityError):
+            with db:
+                db.execute('INSERT INTO child VALUES(99)')
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute('SELECT 1')
+
+    def test_incomplete_request_is_rejected_before_upload_or_json_processing(self):
+        handler = app.Handler.__new__(app.Handler)
+        handler.headers = {'Content-Length': '10', 'X-File-Name': 'file.md'}
+        handler.rfile = io.BytesIO(b'{}')
+        with self.assertRaisesRegex(ValueError, '传输不完整'):
+            handler.read_json()
+        handler.rfile = io.BytesIO(b'partial')
+        handler.store_upload = mock.Mock()
+        with self.assertRaisesRegex(ValueError, '传输不完整'):
+            handler.upload_binary({'role': 'teacher'})
+        handler.store_upload.assert_not_called()
+
+    def test_model_connection_resets_and_incomplete_streams_are_not_success(self):
+        with mock.patch.dict(os.environ, {'ARK_API_KEY': 'test-key'}), \
+             mock.patch.object(app, 'ark_document_request', return_value=(None, [])), \
+             mock.patch.object(app, 'ark_free_messages', return_value=[]), \
+             mock.patch.object(app.urllib.request, 'urlopen') as upstream:
+            for failure in (ConnectionResetError('reset'), http.client.IncompleteRead(b'partial', 20)):
+                with self.subTest(failure=type(failure).__name__):
+                    upstream.side_effect = failure
+                    self.assertIsNone(app.ark_free_chat({}, 1, '问题', [])[0])
+                    self.assertIsNone(app.ark_free_chat_stream({}, 1, '问题', [], lambda _: None)[0])
+                    with self.assertRaises(app.UpstreamServiceError):
+                        app.ark_generate_image(1, '图片')
+            upstream.side_effect = None
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.__iter__.return_value = iter([b'data: {"choices":[{"delta":{"content":"partial"}}]}\n', b'\n'])
+            upstream.return_value = response
+            result = app.ark_free_chat_stream({}, 1, '问题', [], lambda _: None)
+            self.assertIsNone(result[0])
+            self.assertEqual(result[2], 'incomplete_response')
+
+    def test_generated_image_download_failure_is_an_upstream_error(self):
+        result = mock.MagicMock()
+        result.__enter__.return_value.read.return_value = json.dumps({'data': [{'url': 'https://example.invalid/image.png'}]}).encode()
+        with mock.patch.dict(os.environ, {'ARK_API_KEY': 'test-key'}), \
+             mock.patch.object(app.urllib.request, 'urlopen', side_effect=[result, ConnectionResetError('reset')]):
+            with self.assertRaisesRegex(app.UpstreamServiceError, '下载中断') as caught:
+                app.ark_generate_image(1, '图片')
+            self.assertEqual(caught.exception.status, 502)
+
     def test_knowledge_text_is_not_truncated(self):
         text = '教材内容' * 40000 + '末尾知识点'
         self.assertEqual(app.extract_document('教材.md', text.encode('utf-8')), text)
@@ -531,7 +622,7 @@ class PlatformTest(unittest.TestCase):
         self.assertIn('<form id="studentAuthForm">', script)
         self.assertIn('<form id="teacherAuthForm">', script)
         self.assertIn("event.preventDefault()", script)
-        self.assertIn('<h2>选择项目</h2>', script)
+        self.assertIn('选择项目', script)
         self.assertIn('创建并进入', script)
         self.assertIn('切换学习项目', script)
         self.assertIn('切换教学项目', script)

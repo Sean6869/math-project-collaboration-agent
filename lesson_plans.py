@@ -9,6 +9,7 @@ import io
 import html
 import json
 import logging
+import http.client
 import mimetypes
 import os
 import re
@@ -320,7 +321,7 @@ def analyze(app, text, images, lesson_count=1):
         raise ValueError(f'豆包接口返回HTTP {exc.code}；请检查模型权限（PDF图片页需要视觉模型）、额度和配置后重试') from exc
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
         raise ValueError('豆包未返回完整有效的结构化内容，请重试') from exc
-    except (TimeoutError, urllib.error.URLError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
         timed_out = isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError)
         logging.warning('Lesson plan analysis upstream %s after %.1fs (timeout=%ss, lessons=%s, images=%s, reason=%s)',
                         'timeout' if timed_out else 'connection failure', time.monotonic() - started,
@@ -368,7 +369,7 @@ def suggest_lesson_count(app, text, images):
         raise ValueError(f'豆包接口返回HTTP {exc.code}，请检查模型权限、额度和配置') from exc
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
         raise ValueError('AI未返回有效的课时建议，请重试') from exc
-    except (TimeoutError, urllib.error.URLError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
         timed_out = isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError)
         logging.warning('Lesson count inspection upstream %s (reason=%s)',
                         'timeout' if timed_out else 'connection failure', type(getattr(exc, 'reason', exc)).__name__)

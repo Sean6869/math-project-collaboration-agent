@@ -379,6 +379,71 @@ class ClassroomTest(unittest.TestCase):
         self.assertEqual(events[-1]['state']['freeAi']['usage'], 1)
         self.assertEqual(events[-1]['state']['freeAi']['conversations'][0]['id'], events[-1]['conversationId'])
 
+    def test_chat_save_failure_rolls_back_answer_quota_and_audit_together(self):
+        def upstream(state, group, prompt, history, on_delta):
+            on_delta('检查单位。')
+            return '检查单位。', 1, 'ok', 'mock'
+        with app.database() as db:
+            db.execute("CREATE TRIGGER fail_chat_audit BEFORE INSERT ON ai_calls BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END")
+        try:
+            request = urllib.request.Request(self.base + '/api/ai/chat/stream', data=json.dumps({'prompt': '检查单位'}).encode(), headers={'Content-Type': 'application/json'})
+            with mock.patch.object(app, 'ark_free_chat_stream', side_effect=upstream), self.student.open(request) as response:
+                events = [json.loads(line[6:]) for line in response.read().decode().splitlines() if line.startswith('data: ')]
+            self.assertEqual([event['type'] for event in events], ['start', 'delta', 'error'])
+            self.assertEqual(events[-1]['status'], 503)
+            state = self.state()
+            self.assertEqual(state['freeAi']['usage'], 0)
+            self.assertEqual(state['freeAi']['conversations'], [])
+            with app.database() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM ai_calls').fetchone()[0], 0)
+        finally:
+            with app.database() as db:
+                db.execute('DROP TRIGGER fail_chat_audit')
+        with mock.patch.object(app, 'ark_free_chat_stream', side_effect=upstream):
+            with self.student.open(request) as response:
+                self.assertIn('"type":"done"', response.read().decode())
+        self.assertEqual(self.state()['freeAi']['usage'], 1)
+
+    def test_upload_database_failure_keeps_no_partial_files_or_knowledge(self):
+        files_before = set(app.UPLOAD_DIR.iterdir())
+        with app.database() as db:
+            db.execute("CREATE TRIGGER fail_upload_event BEFORE INSERT ON events WHEN NEW.event_type='file_upload' BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END")
+        try:
+            for client, name in ((self.teacher, '资料.md'), (self.student, '记录.txt')):
+                with self.subTest(name=name):
+                    status, data = self.req(client, '/api/files', {'name': name, 'content': base64.b64encode(b'original document').decode()})
+                    self.assertEqual(status, 503, data)
+                    self.assertEqual(set(app.UPLOAD_DIR.iterdir()), files_before)
+            with app.database() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM files').fetchone()[0], 0)
+            self.assertNotIn('资料.md', self.state()['teacherConfig'].get('knowledge', []))
+        finally:
+            with app.database() as db:
+                db.execute('DROP TRIGGER fail_upload_event')
+        self.assertEqual(self.req(self.teacher, '/api/files', {'name': '资料.md', 'content': base64.b64encode(b'original document').decode()})[0], 200)
+
+    def test_failed_file_deletion_preserves_original_file(self):
+        status, uploaded = self.req(self.teacher, '/api/files', {'name': '资料.md', 'content': base64.b64encode(b'original document').decode()})
+        self.assertEqual(status, 200)
+        file_id = uploaded['file']['id']
+        with app.database() as db:
+            stored = db.execute('SELECT stored_name FROM files WHERE id=?', (file_id,)).fetchone()[0]
+            db.execute("CREATE TRIGGER fail_file_delete BEFORE DELETE ON files BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END")
+        try:
+            for path, method, body in (('/api/files/' + file_id, 'DELETE', None),
+                                       ('/api/knowledge/remove', 'POST', {'name': '资料.md'})):
+                with self.subTest(path=path):
+                    self.assertEqual(self.req(self.teacher, path, body, method=method)[0], 503)
+                    self.assertEqual((app.UPLOAD_DIR / stored).read_bytes(), b'original document')
+                    with app.database() as db:
+                        self.assertIsNotNone(db.execute('SELECT 1 FROM files WHERE id=?', (file_id,)).fetchone())
+        finally:
+            with app.database() as db:
+                db.execute('DROP TRIGGER fail_file_delete')
+        self.assertEqual(self.req(self.teacher, '/api/knowledge/remove', {'name': '资料.md'})[0], 200)
+        self.assertFalse((app.UPLOAD_DIR / stored).exists())
+        self.assertNotIn('资料.md', self.state()['teacherConfig'].get('knowledge', []))
+
     def test_slow_hint_does_not_block_saves_or_overwrite_student_work(self):
         entered, release = threading.Event(), threading.Event()
         result = []

@@ -86,7 +86,7 @@ docker run --env-file .env -p 8000:8000 -v math-project-data:/app/data math-proj
 
 - 设置 `MPT_ENV=production`、管理员教师账号和至少8位强密码；初始化完成后可从部署环境移除明文初始化密码；
 - 项目由教师设置学校、年级、班级和小组数量；管理员可调整对应班级和小组信息；
-- 教师密码使用慢哈希完成登录验证；可查看副本使用账号加密密钥保护。部署时须同时备份数据目录以及环境变量 `MPT_ACCOUNT_ENCRYPTION_KEY`；未设置该变量时，密钥保存在数据目录的 `account-encryption.key`；
+- 教师密码使用慢哈希完成登录验证；可查看副本使用账号加密密钥保护。通过已有密文验证的密钥会持久化到数据目录的 `account-encryption.key`，部署时须同时备份数据目录及环境变量 `MPT_ACCOUNT_ENCRYPTION_KEY`。配置异常时仅复用能解密已有密码的密钥；已有密文且原密钥丢失时需恢复备份，不能生成新密钥覆盖；
 - HTTPS 部署设置 `MPT_COOKIE_SECURE=1`；腾讯云临时 HTTP 部署设置为 `0`；
 - 持久化并定期备份 `/app/data`；
 - 不把 `.env`、数据库、上传文件或火山方舟密钥提交到代码仓库；

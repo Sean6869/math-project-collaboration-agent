@@ -8,6 +8,7 @@ import csv
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 import contextvars
+from contextlib import nullcontext
 import functools
 import gzip
 import hashlib
@@ -154,9 +155,10 @@ def utc_now() -> str:
 
 class ClosingConnection(sqlite3.Connection):
     def __exit__(self, exc_type, exc_value, traceback):
-        result = super().__exit__(exc_type, exc_value, traceback)
-        self.close()
-        return result
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
 
 
 class UpstreamServiceError(ValueError):
@@ -167,12 +169,16 @@ class UpstreamServiceError(ValueError):
 
 def database() -> sqlite3.Connection:
     db = sqlite3.connect(DB_PATH, timeout=20, factory=ClosingConnection)
-    db.create_function("current_project", 0, lambda: PROJECT_CONTEXT.get())
-    db.create_function("current_class", 0, lambda: accounts.CLASS_CONTEXT.get())
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    db.execute("PRAGMA busy_timeout=5000")
-    db.execute("PRAGMA synchronous=NORMAL")
+    try:
+        db.create_function("current_project", 0, lambda: PROJECT_CONTEXT.get())
+        db.create_function("current_class", 0, lambda: accounts.CLASS_CONTEXT.get())
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=20000")
+        db.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.Error:
+        db.close()
+        raise
     return db
 
 
@@ -487,18 +493,20 @@ def state_get(scope: str) -> dict:
         return {}
 
 
-def state_put(scope: str, value: dict, preserve_roles: bool = False) -> None:
+def state_put(scope: str, value: dict, preserve_roles: bool = False, *, connection=None) -> None:
     scope = state_scope(scope)
-    with database() as db:
+    with database() if connection is None else nullcontext(connection) as db:
         if scope.endswith(':class') or scope == 'class':
-            db.execute('BEGIN IMMEDIATE')
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
             lesson_plans.preserve_published_project(
                 db, value,
                 scope,
                 scope.rsplit(':', 1)[0] + ':project-plan' if ':' in scope else 'project-plan',
             )
         if preserve_roles:
-            db.execute("BEGIN IMMEDIATE")
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM states WHERE scope=?", (scope,)).fetchone()
             saved = json.loads(row[0]) if row else {}
             for key in ("roles", "roleRound", "roleHistory"):
@@ -878,8 +886,8 @@ def merged_state(group_no: int, monitoring: bool = True) -> dict:
     return value if monitoring else classroom.student_view(value)
 
 
-def record_event(actor: str, group_no: int | None, event_type: str, stage: int | None, data: str) -> None:
-    with database() as db:
+def record_event(actor: str, group_no: int | None, event_type: str, stage: int | None, data: str, *, connection=None) -> None:
+    with database() if connection is None else nullcontext(connection) as db:
         db.execute(
             "INSERT INTO events(ts,actor,group_no,event_type,stage,data) VALUES(?,?,?,?,?,?)",
             (utc_now(), actor, group_no, event_type[:64], stage, data[:2000]),
@@ -1538,10 +1546,10 @@ def ark_hint(
         try:
             detail = json.loads(exc.read()).get("error", {})
             message = re.sub(r"\s+", " ", str(detail.get("message", ""))).strip()[:160]
-        except (json.JSONDecodeError, AttributeError, ValueError):
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, AttributeError, ValueError):
             message = ""
         return None, latency, f"HTTP {exc.code}: {message}".rstrip(": ")
-    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, KeyError, IndexError, AttributeError, TypeError, ValueError) as exc:
         latency = round((time.perf_counter() - started) * 1000)
         return None, latency, type(exc).__name__
 
@@ -1665,7 +1673,7 @@ def ark_recognize_images(image_urls: list[str]) -> str:
         if not text:
             raise ValueError('empty response')
         return text[:4000]
-    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, TypeError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, KeyError, IndexError, AttributeError, ValueError, TypeError) as exc:
         raise UpstreamServiceError("图片没有识别成功，照片已保留，请稍后重试。", HTTPStatus.BAD_GATEWAY) from exc
 
 
@@ -1929,10 +1937,10 @@ def ark_free_chat(
         try:
             detail = json.loads(exc.read()).get("error", {})
             message = re.sub(r"\s+", " ", str(detail.get("message", ""))).strip()[:300]
-        except (json.JSONDecodeError, AttributeError, ValueError):
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, AttributeError, ValueError):
             message = ""
         return None, latency, f"HTTP {exc.code}: {message}".rstrip(": "), model
-    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, KeyError, IndexError, AttributeError, TypeError, ValueError) as exc:
         latency = round((time.perf_counter() - started) * 1000)
         if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
             return None, latency, f"timeout after {ARK_TEXT_TIMEOUT_SECONDS}s", model
@@ -1966,14 +1974,19 @@ def ark_free_chat_stream(
     model = json.loads(request.data)['model']
     started = time.perf_counter()
     answer_parts = []
+    completed = False
     try:
         with urllib.request.urlopen(request, timeout=ARK_TEXT_TIMEOUT_SECONDS) as response:
             for raw_event in sse_payloads(response):
                 if raw_event == "[DONE]":
+                    completed = True
                     break
                 body = json.loads(raw_event)
+                if body.get('error') or body.get('type') in ('error', 'response.failed', 'response.incomplete'):
+                    raise ValueError('AI response did not complete')
                 if sources:
                     if body.get("type") == "response.completed":
+                        completed = True
                         break
                     if body.get("type") == "response.output_text.delta" and body.get("delta"):
                         text = str(body["delta"])
@@ -1981,6 +1994,8 @@ def ark_free_chat_stream(
                         on_delta(text)
                     continue
                 choice = (body.get("choices") or [{}])[0]
+                if choice.get('finish_reason') == 'stop':
+                    completed = True
                 delta = choice.get("delta") or {}
                 content = delta.get("content")
                 if content is None:
@@ -1990,6 +2005,8 @@ def ark_free_chat_stream(
                     answer_parts.append(text)
                     on_delta(text)
         latency = round((time.perf_counter() - started) * 1000)
+        if not completed:
+            return None, latency, 'incomplete_response', model
         answer = "".join(answer_parts).strip()
         return answer[:12000] if answer else None, latency, "ok", model
     except urllib.error.HTTPError as exc:
@@ -1997,10 +2014,10 @@ def ark_free_chat_stream(
         try:
             detail = json.loads(exc.read()).get("error", {})
             message = re.sub(r"\s+", " ", str(detail.get("message", ""))).strip()[:300]
-        except (json.JSONDecodeError, AttributeError, ValueError):
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, AttributeError, ValueError):
             message = ""
         return None, latency, f"HTTP {exc.code}: {message}".rstrip(": "), model
-    except (AttributeError, urllib.error.URLError, TimeoutError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+    except (AttributeError, OSError, urllib.error.URLError, http.client.HTTPException, KeyError, IndexError, TypeError, ValueError) as exc:
         latency = round((time.perf_counter() - started) * 1000)
         if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
             return None, latency, f"timeout after {ARK_TEXT_TIMEOUT_SECONDS}s", model
@@ -2028,12 +2045,17 @@ def save_generated_file(group: int, name: str, mime: str, raw: bytes) -> dict:
     file_id = secrets.token_hex(12)
     stored = f"ai-{file_id}{Path(name).suffix or '.bin'}"
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    (UPLOAD_DIR / stored).write_bytes(raw)
-    with database() as db:
-        db.execute(
-            "INSERT INTO files(id,original_name,stored_name,mime,size,extracted_text,uploaded_at,uploaded_by,group_no) VALUES(?,?,?,?,?,?,?,?,?)",
-            (file_id, name[:160], stored, mime, len(raw), "", utc_now(), "student-ai", group),
-        )
+    target = UPLOAD_DIR / stored
+    try:
+        target.write_bytes(raw)
+        with database() as db:
+            db.execute(
+                "INSERT INTO files(id,original_name,stored_name,mime,size,extracted_text,uploaded_at,uploaded_by,group_no) VALUES(?,?,?,?,?,?,?,?,?)",
+                (file_id, name[:160], stored, mime, len(raw), "", utc_now(), "student-ai", group),
+            )
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
     return {"id": file_id, "name": name[:160], "mime": mime, "size": len(raw), "url": f"/api/ai/files/{file_id}"}
 
 
@@ -2067,7 +2089,7 @@ def ark_generate_image(group: int, prompt: str) -> tuple[dict, int]:
                 error_code = str(error.get("code", "")).strip()
                 error_message = str(error.get("message", "")).strip()
             request_id = str(decoded.get("request_id", "")).strip() if isinstance(decoded, dict) else ""
-        except (AttributeError, TypeError, json.JSONDecodeError):
+        except (OSError, http.client.HTTPException, AttributeError, TypeError, json.JSONDecodeError):
             pass
         if exc.code == HTTPStatus.TOO_MANY_REQUESTS and error_code == "SetLimitExceeded":
             message = (
@@ -2094,7 +2116,7 @@ def ark_generate_image(group: int, prompt: str) -> tuple[dict, int]:
                  audit_detail[:2000]),
             )
         raise UpstreamServiceError(message, int(status)) from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError) as exc:
         raise UpstreamServiceError(f"图片生成接口请求失败：{type(exc).__name__}", HTTPStatus.BAD_GATEWAY) from exc
 
     try:
@@ -2112,6 +2134,8 @@ def ark_generate_image(group: int, prompt: str) -> tuple[dict, int]:
                         raw = image_response.read(20 * 1024 * 1024 + 1)
                 except urllib.error.HTTPError as exc:
                     raise UpstreamServiceError(f"生成图片地址下载HTTP {exc.code}", HTTPStatus.BAD_GATEWAY) from exc
+                except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+                    raise UpstreamServiceError("生成图片下载中断，请稍后重试", HTTPStatus.BAD_GATEWAY) from exc
             else:
                 raise ValueError("图片服务未返回图片内容（既无b64_json也无url）")
         if not raw:
@@ -2267,6 +2291,16 @@ def knowledge_snapshot() -> dict:
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def handle_one_request(self) -> None:
+        self._response_started = False
+        try:
+            super().handle_one_request()
+        except sqlite3.Error as exc:
+            self.log_error('database request failed: %r', exc)
+            if not self._response_started:
+                self.json_response({"error": "数据库暂时不可用，本次请求未完成，请稍后重试"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            self.close_connection = True
+
     server_version = "Maple"
 
     def translate_path(self, path: str) -> str:
@@ -2314,6 +2348,7 @@ class Handler(SimpleHTTPRequestHandler):
         return super().send_head()
 
     def end_headers(self) -> None:
+        self._response_started = True
         path = urlparse(self.path).path
         if not path.startswith("/api/"):
             if path.startswith("/vendor/math-viz-kit/"):
@@ -2383,8 +2418,11 @@ class Handler(SimpleHTTPRequestHandler):
             raise ValueError("请求为空或超过大小限制")
         try:
             self._body_read = True
-            value = json.loads(self.rfile.read(length))
-        except json.JSONDecodeError as exc:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("请求内容传输不完整，请重新提交")
+            value = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ValueError("JSON格式无效") from exc
         if not isinstance(value, dict):
             raise ValueError("请求必须是JSON对象")
@@ -2888,9 +2926,12 @@ class Handler(SimpleHTTPRequestHandler):
                     self.json_response({"error": "该文件已关联历史版本，请保留原始证据。"}, HTTPStatus.CONFLICT)
                     return
             target = UPLOAD_DIR / row["stored_name"]
-            if target.resolve().parent == UPLOAD_DIR.resolve() and target.exists():
-                target.unlink()
             db.execute("DELETE FROM files WHERE id=? AND (project_id=current_project() OR uploaded_by='builtin-knowledge')", (file_id,))
+        if target.resolve().parent == UPLOAD_DIR.resolve():
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as exc:
+                self.log_error('deleted file cleanup failed: %r', exc)
         if session["role"] == "student":
             group = state_get(f"group:{session['groupId']}")
             evidence_before = group.get("evidence", [])
@@ -3562,15 +3603,15 @@ class Handler(SimpleHTTPRequestHandler):
         workspace["activeConversationId"] = conversation["id"]
         workspace["usage"] += 1
         context["group_state"]["freeAi"] = workspace
-        state_put(f"group:{context['group']}", context["group_state"])
         intent = context["intent"]
         with database() as db:
+            state_put(f"group:{context['group']}", context["group_state"], connection=db)
             db.execute(
                 "INSERT INTO ai_calls(ts,group_no,level,model,latency_ms,status,detail) VALUES(?,?,?,?,?,?,?)",
                 (utc_now(), context["group"], "FREE_IMAGE" if intent == "image" else "FREE_TEXT",
                  model, latency, "returned", ("image_saved" if intent == "image" else status)[:1000]),
             )
-        record_event("student", context["group"], "ai_boundary" if "blocked" in status else "free_ai_chat", context["state"].get("currentStage"), f"{intent}|{status}")
+            record_event("student", context["group"], "ai_boundary" if "blocked" in status else "free_ai_chat", context["state"].get("currentStage"), f"{intent}|{status}", connection=db)
         response = {
             "ok": True, "answer": answer, "intent": intent, "source": "ark", "model": model,
             "conversationId": conversation["id"], "usage": workspace["usage"], "quota": context["quota"],
@@ -3711,6 +3752,9 @@ class Handler(SimpleHTTPRequestHandler):
             self.sse_event({"type": "done", **response})
         except UpstreamServiceError as exc:
             self.sse_event({"type": "error", "message": str(exc), "status": exc.status})
+        except sqlite3.Error as exc:
+            self.log_error('AI conversation database save failed: %r', exc)
+            self.sse_event({"type": "error", "message": "对话保存失败，请稍后重试", "status": HTTPStatus.SERVICE_UNAVAILABLE})
         except (AttributeError, ValueError, TypeError, KeyError) as exc:
             self.sse_event({"type": "error", "message": "AI暂时不可用，文字和图片已保留，请重试。", "status": HTTPStatus.BAD_GATEWAY})
         except (BrokenPipeError, ConnectionResetError):
@@ -4039,22 +4083,25 @@ class Handler(SimpleHTTPRequestHandler):
         name = Path(str(body.get("name", ""))).name[:180]
         if not name:
             raise ValueError("材料名称无效")
-        with database() as db:
-            rows = db.execute(
-                "SELECT id,stored_name FROM files WHERE original_name=? AND project_id=current_project() AND uploaded_by='teacher'", (name,)
-            ).fetchall()
-            for row in rows:
-                target = UPLOAD_DIR / row["stored_name"]
-                if target.resolve().parent == UPLOAD_DIR.resolve() and target.exists():
-                    target.unlink()
-            db.execute("DELETE FROM files WHERE original_name=? AND project_id=current_project() AND uploaded_by='teacher'", (name,))
         class_state = state_get("class")
         config = class_state.get("teacherConfig", {}) if isinstance(class_state.get("teacherConfig"), dict) else {}
         config["knowledge"] = [item for item in config.get("knowledge", []) if item != name]
         config["knowledgePending"] = [item for item in config.get("knowledgePending", []) if item != name]
         class_state["teacherConfig"] = config
-        state_put("class", class_state)
-        record_event("teacher", None, "file_delete", None, name)
+        with database() as db:
+            rows = db.execute(
+                "SELECT id,stored_name FROM files WHERE original_name=? AND project_id=current_project() AND uploaded_by='teacher'", (name,)
+            ).fetchall()
+            db.execute("DELETE FROM files WHERE original_name=? AND project_id=current_project() AND uploaded_by='teacher'", (name,))
+            state_put("class", class_state, connection=db)
+            record_event("teacher", None, "file_delete", None, name, connection=db)
+        for row in rows:
+            target = UPLOAD_DIR / row["stored_name"]
+            if target.resolve().parent == UPLOAD_DIR.resolve():
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError as exc:
+                    self.log_error('deleted knowledge file cleanup failed: %r', exc)
         self.json_response({"ok": True, "state": merged_state(1)})
 
     def upload(self, session: dict, body: dict) -> None:
@@ -4075,6 +4122,8 @@ class Handler(SimpleHTTPRequestHandler):
         name = Path(unquote(self.headers.get("X-File-Name", ""))).name[:180]
         raw = self.rfile.read(length)
         self._body_read = True
+        if len(raw) != length:
+            raise ValueError("文件传输不完整，请重新上传")
         self.store_upload(session, name, raw)
 
     def store_upload(self, session: dict, name: str, raw: bytes) -> None:
@@ -4088,15 +4137,14 @@ class Handler(SimpleHTTPRequestHandler):
             raise ValueError("文件为空或超过上传限制")
         file_id = secrets.token_hex(12)
         stored = f"{file_id}{suffix}"
-        (UPLOAD_DIR / stored).write_bytes(raw)
+        target = UPLOAD_DIR / stored
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
         extracted = extract_document(name, raw)
         purpose = self.headers.get("X-File-Purpose", "")
         student_purposes = {"math-stage": "student-math-stage", "math-lab": "student-math-lab"}
         uploaded_by = "teacher" if session["role"] == "teacher" else student_purposes.get(purpose, "student-evidence")
         group_no = None if session["role"] == "teacher" else session.get("groupId")
-        with database() as db:
-            db.execute("INSERT INTO files(id,original_name,stored_name,mime,size,extracted_text,uploaded_at,uploaded_by,group_no) VALUES(?,?,?,?,?,?,?,?,?)", (file_id, name, stored, mime, len(raw), extracted, utc_now(), uploaded_by, group_no))
+        class_state = None
         if session["role"] == "teacher":
             class_state = state_get("class")
             config = class_state.get("teacherConfig", {})
@@ -4109,8 +4157,16 @@ class Handler(SimpleHTTPRequestHandler):
                 knowledge.append(name)
             config["knowledge"] = knowledge
             class_state["teacherConfig"] = config
-            state_put("class", class_state)
-        record_event(session["role"], group_no, "file_upload", 4 if session["role"] == "student" else None, name)
+        try:
+            target.write_bytes(raw)
+            with database() as db:
+                db.execute("INSERT INTO files(id,original_name,stored_name,mime,size,extracted_text,uploaded_at,uploaded_by,group_no) VALUES(?,?,?,?,?,?,?,?,?)", (file_id, name, stored, mime, len(raw), extracted, utc_now(), uploaded_by, group_no))
+                if class_state is not None:
+                    state_put("class", class_state, connection=db)
+                record_event(session["role"], group_no, "file_upload", 4 if session["role"] == "student" else None, name, connection=db)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
         self.json_response({"file": {"id": file_id, "name": name, "mime": mime, "size": len(raw), "uploadedBy": uploaded_by, "uploadedAt": utc_now(), "indexed": bool(extracted)}})
 
     def export_events(self, fmt: str) -> None:

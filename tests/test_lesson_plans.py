@@ -2,6 +2,7 @@ import base64
 import copy
 import http.cookiejar
 import io
+import http.client
 import json
 import os
 from pathlib import Path
@@ -224,6 +225,12 @@ class LessonPlanTest(unittest.TestCase):
             call.side_effect = urllib.error.URLError('connection refused')
             with self.assertRaisesRegex(ValueError, '无法连接豆包解析服务'):
                 plans.analyze(app, '教案正文', [], 4)
+            for failure in (ConnectionResetError('reset'), http.client.IncompleteRead(b'partial', 20)):
+                call.side_effect = failure
+                with self.assertRaisesRegex(ValueError, '无法连接豆包解析服务'):
+                    plans.analyze(app, '教案正文', [], 4)
+                with self.assertRaisesRegex(ValueError, '无法连接豆包课时判断服务'):
+                    plans.suggest_lesson_count(app, '教案正文', [])
             call.side_effect = urllib.error.URLError(TimeoutError('timed out'))
             with self.assertRaisesRegex(ValueError, '等待超过240秒'):
                 plans.analyze(app, '教案正文', [], 4)

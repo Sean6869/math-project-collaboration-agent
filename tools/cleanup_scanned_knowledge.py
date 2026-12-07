@@ -12,6 +12,7 @@ Markdown, student uploads, and the rest of the database untouched.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import os
 import sqlite3
 from pathlib import Path
@@ -66,7 +67,7 @@ def main() -> int:
     if not SOURCE_DIR.is_dir():
         raise SystemExit(f"找不到知识库目录：{SOURCE_DIR}")
 
-    with sqlite3.connect(DB_PATH) as connection:
+    with closing(sqlite3.connect(DB_PATH)) as connection, connection:
         rows = builtin_pdf_rows(
             connection, all_pdf=args.all_pdf, min_text_chars=args.min_text_chars,
         )
@@ -90,16 +91,17 @@ def main() -> int:
         connection.execute("BEGIN IMMEDIATE")
         for row in rows:
             file_id = row["id"]
-            stored = safe_child(UPLOAD_DIR, row["stored_name"])
-            source = safe_child(SOURCE_DIR, row["original_name"])
             connection.execute("DELETE FROM knowledge_chunks WHERE local_file_id=?", (file_id,))
             connection.execute("DELETE FROM knowledge_provider_files WHERE local_file_id=?", (file_id,))
             connection.execute("DELETE FROM files WHERE id=? AND uploaded_by='builtin-knowledge'", (file_id,))
+        connection.commit()
+        for row in rows:
+            stored = safe_child(UPLOAD_DIR, row["stored_name"])
+            source = safe_child(SOURCE_DIR, row["original_name"])
             if stored and stored.is_file():
                 stored.unlink()
             if source and source.is_file() and source.suffix.lower() == ".pdf":
                 source.unlink()
-        connection.commit()
 
     print("清理完成：扫描版 PDF、平台副本和对应识别记录已移除；Markdown 与其他数据未改动。")
     return 0
