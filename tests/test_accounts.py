@@ -17,6 +17,78 @@ import accounts
 
 
 class AccountsTest(unittest.TestCase):
+    def test_projectless_class_cannot_read_default_class_files(self):
+        status, uploaded = self.req(self.admin, '/api/files', {'name': '管理员资料.md', 'content': 'cHJpdmF0ZSBkb2N1bWVudA=='})
+        self.assertEqual(status, 200)
+        file_id = uploaded['file']['id']
+        _, cid, teacher = self.teacher_class()
+        student = self.student(cid)
+        for client in (teacher, student):
+            self.assertEqual(self.req(client, '/api/files')[1]['files'], [])
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                client.open(self.base + '/api/files/' + file_id)
+            self.assertEqual(caught.exception.code, 404)
+        self.assertFalse(any(row['event_type'] == 'file_upload' for row in self.req(teacher, '/api/export?format=json')[1]))
+        self.assertEqual(self.req(teacher, '/api/files', {'name': '本班资料.md', 'content': 'b3duIGRvY3VtZW50'})[0], 200)
+        self.assertEqual([item['name'] for item in self.req(teacher, '/api/files')[1]['files']], ['本班资料.md'])
+        self.assertEqual(self.req(self.admin, '/api/files')[1]['files'][0]['name'], '管理员资料.md')
+
+    def test_invalid_save_group_returns_json_without_modifying_state(self):
+        for group in ('invalid', [], {}):
+            request = urllib.request.Request(self.base + '/api/state', method='PUT', data=json.dumps({'state': {'groupId': group}}).encode(), headers={'Content-Type': 'application/json'})
+            with self.subTest(group=group), self.assertRaises(urllib.error.HTTPError) as caught:
+                self.admin.open(request, timeout=5)
+            with caught.exception as response:
+                self.assertEqual(response.code, 400)
+                self.assertIn('小组', json.loads(response.read())['error'])
+
+    def test_hint_receipts_are_isolated_between_projectless_classes(self):
+        default_student = self.student()
+        _, cid, _ = self.teacher_class()
+        other_student = self.student(cid)
+        body = {'done': '已圈出数量', 'issue': '单位不清楚', 'requestId': 'same-request-id'}
+        with mock.patch.object(app, 'ark_hint', return_value=('请先核对两个数量的单位。', 1, 'ok')) as upstream:
+            for client in (default_student, other_student, default_student):
+                self.assertEqual(self.req(client, '/api/hints', body)[0], 200)
+            self.assertEqual(upstream.call_count, 2)
+        with app.database() as db:
+            receipts = {row[0] for row in db.execute('SELECT project_id FROM classroom_requests WHERE request_id=?', (body['requestId'],))}
+        self.assertEqual(receipts, {'', 'class:' + cid})
+
+    def test_login_limit_cannot_be_bypassed_with_class_or_username_padding(self):
+        try:
+            for index in range(10):
+                status, _ = self.req(self.client(), '/api/login', {'role': 'teacher', 'username': 'admin_teacher' + ' ' * (index % 2), 'password': 'incorrect', 'classId': 'made-up-' + str(index)})
+                self.assertEqual(status, 401)
+            status, _ = self.req(self.client(), '/api/login', {'role': 'teacher', 'username': 'admin_teacher', 'password': 'AdminPassword#2026', 'classId': 'another-class'})
+            self.assertEqual(status, 429)
+        finally:
+            with app.LOGIN_LOCK:
+                for key in list(app.LOGIN_FAILURES):
+                    if key[-1] == 'admin_teacher':
+                        app.LOGIN_FAILURES.pop(key)
+
+    def test_legacy_class_reset_preserves_other_classes_and_teacher_templates(self):
+        app.state_put('group:1', {'workspace': {'problem': '默认班级记录'}})
+        _, cid, teacher = self.teacher_class()
+        token = accounts.CLASS_CONTEXT.set(cid)
+        app.state_put('group:1', {'workspace': {'problem': '另一班记录'}})
+        accounts.CLASS_CONTEXT.reset(token)
+        with app.database() as db:
+            db.execute('INSERT INTO states VALUES(?,?,?)', ('teacher:1:field-templates', '{"items":["私有模板"]}', app.utc_now()))
+        self.assertEqual(self.req(teacher, '/api/state/reset', {})[0], 200)
+        self.assertEqual(app.state_get('group:1')['workspace']['problem'], '默认班级记录')
+        token = accounts.CLASS_CONTEXT.set(cid)
+        self.assertEqual(app.state_get('group:1'), {})
+        app.state_put('group:1', {'workspace': {'problem': '另一班新记录'}})
+        accounts.CLASS_CONTEXT.reset(token)
+        self.assertEqual(self.req(self.admin, '/api/state/reset', {})[0], 200)
+        token = accounts.CLASS_CONTEXT.set(cid)
+        self.assertEqual(app.state_get('group:1')['workspace']['problem'], '另一班新记录')
+        accounts.CLASS_CONTEXT.reset(token)
+        with app.database() as db:
+            self.assertIsNotNone(db.execute("SELECT 1 FROM states WHERE scope='teacher:1:field-templates'").fetchone())
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.patches=[mock.patch.object(app,key,value) for key,value in {
@@ -72,6 +144,92 @@ class AccountsTest(unittest.TestCase):
         for value, expected in cases:
             with self.subTest(value=value):
                 self.assertEqual(accounts.normalize_class_name(value), expected)
+
+    def test_classless_accounts_cannot_read_or_reset_another_class_legacy_state(self):
+        app.state_put('group:1', {'workspace': {'problem': '管理员班级的记录'}})
+        status, registered = self.req(self.client(), '/api/teacher/register', {'username': 'classless_teacher', 'password': 'ClasslessPassword#2026'})
+        self.assertEqual(status, 201)
+        teacher = self.client()
+        self.assertEqual(self.req(teacher, '/api/login', {'role': 'teacher', 'username': 'classless_teacher', 'password': 'ClasslessPassword#2026'})[0], 200)
+        student = self.client()
+        self.assertEqual(self.req(student, '/api/login', {'role': 'student', 'groupId': 1, 'studentCode': registered['studentLoginCode']})[0], 200)
+        for client in (teacher, student):
+            self.assertEqual(self.req(client, '/api/state')[0], 409)
+            self.assertEqual(self.req(client, '/api/class-board')[0], 409)
+            self.assertEqual(self.req(client, '/api/projects')[1]['projects'], [])
+        self.assertEqual(self.req(teacher, '/api/state/reset', {})[0], 409)
+        self.assertEqual(self.req(teacher, '/api/student-login-code')[0], 200)
+        self.assertEqual(app.state_get('group:1')['workspace']['problem'], '管理员班级的记录')
+
+    def test_student_project_access_checks_the_actual_group_count(self):
+        self.manage({'action': 'class_save', 'name': '另一个班', 'teacherId': 1, 'groupCount': 5})
+        status, created = self.req(self.admin, '/api/projects', {'action': 'create', 'name': '三组课堂'})
+        self.assertEqual(status, 201)
+        pid = created['projectId']
+        self.publish(pid, '本项目记录')
+        with app.database() as db:
+            code = db.execute('SELECT student_login_code FROM teachers WHERE id=1').fetchone()[0]
+        student = self.client()
+        self.assertEqual(self.req(student, '/api/login', {'role': 'student', 'groupId': 20, 'studentCode': code})[0], 200)
+        self.assertIsNone(self.req(student, '/api/session')[1]['projectId'])
+        self.assertEqual(self.req(student, '/api/state')[0], 409)
+        self.assertEqual(self.req(student, '/api/projects', {'projectId': pid})[0], 403)
+        # Sessions issued by older versions must also fail the access check.
+        with app.database() as db:
+            db.execute("UPDATE sessions SET project_id=?,class_id=NULL WHERE role='student'", (pid,))
+        self.assertEqual(self.req(student, '/api/state')[0], 403)
+        valid = self.client()
+        self.assertEqual(self.req(valid, '/api/login', {'role': 'student', 'groupId': 3, 'studentCode': code})[0], 200)
+        self.assertEqual(self.req(valid, '/api/session')[1]['classId'], 'default')
+        self.assertEqual(self.req(valid, '/api/state')[1]['state']['groupId'], 3)
+
+    def test_course_material_download_is_bound_to_the_selected_project(self):
+        pid = self.req(self.admin, '/api/projects', {'action': 'create', 'name': '材料所属项目'})[1]['projectId']
+        self.publish(pid, '任务')
+        token = app.PROJECT_CONTEXT.set(pid)
+        app.state_put('project-plan', {'supportMaterial': {'id': 'shared-document', 'name': '教案.txt'}})
+        app.PROJECT_CONTEXT.reset(token)
+        tid, _, teacher = self.teacher_class()
+        self.assertEqual(self.req(teacher, '/api/projects', {'action': 'create', 'name': '其他教师项目'})[0], 201)
+        with app.database() as db:
+            db.execute('INSERT INTO course_material VALUES(?,?,?)', ('shared-document', '教案.txt', b'private lesson content'))
+            db.execute('INSERT INTO course_resources VALUES(?,?,?,?,?,?)', ('own-resource', tid, '清单.txt', 'text/plain', b'own resource', app.utc_now()))
+        url = self.base + '/api/lesson-plan/material?id=shared-document'
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            teacher.open(url)
+        self.assertEqual(caught.exception.code, 404)
+        with self.admin.open(url) as response:
+            self.assertEqual(response.read(), b'private lesson content')
+        with teacher.open(self.base + '/api/lesson-plan/material?id=own-resource') as response:
+            self.assertEqual(response.read(), b'own resource')
+
+    def test_invalid_query_and_login_role_return_validation_errors(self):
+        self.assertEqual(self.req(self.admin, '/api/state?group=invalid')[0], 400)
+        self.assertEqual(self.req(self.client(), '/api/login', {'role': [], 'username': 'test', 'password': 'test'})[0], 400)
+
+    def test_resource_used_by_another_project_cannot_be_deleted(self):
+        from test_lesson_plans import modern_plan
+        first = self.req(self.admin, '/api/projects', {'action': 'create', 'name': '第一个材料项目'})[1]['projectId']
+        with app.database() as db:
+            db.execute('INSERT INTO course_resources VALUES(?,?,?,?,?,?)', ('shared-resource', 1, '清单.txt', 'text/plain', b'shared resource', app.utc_now()))
+        body = {'plan': modern_plan(), 'selectedLesson': 1, 'revision': 0, 'reviewed': True, 'resourceIds': ['shared-resource']}
+        self.assertEqual(self.req(self.admin, '/api/lesson-plan/publish', body)[0], 200)
+        second = self.req(self.admin, '/api/projects', {'action': 'create', 'name': '第二个材料项目'})[1]['projectId']
+        self.assertEqual(self.req(self.admin, '/api/lesson-plan/publish', body)[0], 200)
+        request = urllib.request.Request(self.base + '/api/lesson-plan/resources/shared-resource', method='DELETE')
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.admin.open(request)
+        self.assertEqual(caught.exception.code, 409)
+        with self.admin.open(self.base + '/api/lesson-plan/material?id=shared-resource') as response:
+            self.assertEqual(response.read(), b'shared resource')
+        self.assertEqual(self.req(self.admin, '/api/projects', {'projectId': first})[0], 200)
+        self.assertEqual(self.req(self.admin, '/api/lesson-plan/publish', dict(body, revision=1, resourceIds=[]))[0], 200)
+        self.assertEqual(self.req(self.admin, '/api/projects', {'projectId': second})[0], 200)
+        with self.admin.open(request) as response:
+            self.assertEqual(json.loads(response.read()), {'ok': True})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.admin.open(self.base + '/api/lesson-plan/material?id=shared-resource')
+        self.assertEqual(caught.exception.code, 404)
 
     def test_registration_recovers_from_invalid_or_changed_environment_key(self):
         from cryptography.fernet import Fernet

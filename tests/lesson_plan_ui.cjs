@@ -16,6 +16,8 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
    const req=route.request(),url=new URL(req.url());let result={};
    if(url.pathname==='/api/session')result={authenticated:true,role:'teacher',teacherId:1,groupCount:3};
    else if(url.pathname==='/api/state')result={state};
+   else if(url.pathname==='/api/class-board')result={groups:state.groups};
+   else if(url.pathname==='/api/admin/access')result={teachers:[{id:1,username:'audit_teacher',is_admin:1}],classes:[]};
    else if(url.pathname==='/api/lesson-plan')result={published,job,fields,resources};
    else if(url.pathname==='/api/lesson-plan/resources'){
     const body=req.postDataJSON();assert.equal(body.name,'采购清单.txt');const item={id:'resource-1',name:body.name,mime:'text/plain'};resources.unshift(item);result=item;
@@ -46,13 +48,13 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
   await page.locator('#pcLesson').selectOption('1');await page.locator('#pcLesson').selectOption('2');assert.equal(await page.getByLabel('学习目标',{exact:true}).inputValue(),'第二课时人工审核目标');
   await page.reload();await page.locator('#pcProject').waitFor();assert.equal(await page.getByLabel('学习目标',{exact:true}).inputValue(),'第二课时人工审核目标');
   await page.locator('#resourceFile').setInputFiles({name:'采购清单.txt',mimeType:'text/plain',buffer:Buffer.from('预算材料')});await page.locator('#resourceUpload').click();await page.getByText('采购清单.txt',{exact:true}).waitFor();
-  await page.locator('#saveProject').click();await page.waitForFunction(()=>document.querySelector('#planSaveStatus').textContent.includes('已发布'));
+  await page.locator('#saveProject').click();await page.waitForFunction(()=>document.querySelector('#planSaveStatus')?.textContent.includes('已发布'));
   assert.match(await page.locator('#planStatus').textContent(),/已发布第2课时/);
   assert.equal(publishCalls,1);assert.equal(published.selectedLesson,2);assert.equal(published.plan.lessons[1].projectInfo.learningObjectives,'第二课时人工审核目标');
   await page.locator('#planFile').setInputFiles({name:'新教案.docx',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',buffer:Buffer.from('mock document')});await page.waitForFunction(()=>document.querySelector('#planStatus').textContent.includes('建议4课时'));assert.equal(await page.locator('#planTotal').inputValue(),'4');
   await page.locator('#planAnalyze').click();await page.waitForFunction(()=>document.querySelector('#planStatus').textContent.includes('超时'));
   assert.equal(await page.getByLabel('学习目标',{exact:true}).inputValue(),'第二课时人工审核目标');assert.equal(await page.locator('[data-material-preview]').count(),2);
-  assert.equal(await page.locator('#planRetry').count(),0);await page.locator('#planTotal').fill('3');await page.locator('#planAnalyze').click();await page.waitForFunction(()=>document.querySelector('#planSaveStatus').textContent==='已填入，待保存');assert.equal(publishCalls,1);assert.equal(analyzeCalls,2);
+  assert.equal(await page.locator('#planRetry').count(),0);await page.locator('#planTotal').fill('3');await page.locator('#planAnalyze').click();await page.waitForFunction(()=>document.querySelector('#planSaveStatus')?.textContent==='已填入，待保存');assert.equal(publishCalls,1);assert.equal(analyzeCalls,2);
   await page.evaluate(()=>scrollTo(0,0));await page.screenshot({path:path.join(os.tmpdir(),'maple-project-metadata-desktop.png'),fullPage:true});
   await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'mobile must not overflow');
   await page.evaluate(()=>scrollTo(0,0));await page.screenshot({path:path.join(os.tmpdir(),'maple-project-metadata-mobile.png'),fullPage:true});
@@ -61,6 +63,8 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
    const url=new URL(route.request().url());let result={};
    if(url.pathname==='/api/session')result={authenticated:true,role:'student',groupId:1,groupCount:3};
    else if(url.pathname==='/api/state')result={state};
+   else if(url.pathname==='/api/class-board')result={groups:state.groups};
+   else if(url.pathname==='/api/admin/access')result={teachers:[{id:1,username:'audit_teacher',is_admin:1}],classes:[]};
    else if(url.pathname==='/api/lesson-plan/current')result={currentLesson:state.currentLesson};
    else if(url.pathname==='/api/lesson-plan/material')return route.fulfill({contentType:'text/html',body:'<p>学生材料正文</p>'});
    await route.fulfill({contentType:'application/json',body:JSON.stringify(result)});
@@ -77,16 +81,18 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
   state.currentLesson={...state.currentLesson,supportMaterial:null,supportMaterials:[],revision:3};
   await page.waitForFunction(()=>!document.querySelector('[data-material-preview]'),{timeout:8000});
   const completeTeacherConfig=state.teacherConfig;state.teacherConfig={mathTopic:'旧版线上状态'};
-  await page.goto(base+'/student/stage1-materials.html');await page.locator('#savePreparation').waitFor();
+  await page.goto(base+'/student/stage1-materials.html');await page.locator('#savePrep').waitFor();
   assert.equal(await page.getByText('平台暂时不可用',{exact:true}).count(),0,'partial legacy state must be normalized');
   state.teacherConfig=completeTeacherConfig;
   // Render every teacher/student entry after the shared UI cleanup.
   await page.unroute('**/api/**');
-  let auditRole='student';state.currentStage=5;
+  let auditRole='student';state.currentStage=5;state.classTargetStage=5;
   await page.route('**/api/**',async route=>{
    const url=new URL(route.request().url());let result={};
    if(url.pathname==='/api/session')result={authenticated:true,role:auditRole,teacherId:1,groupId:1,groupCount:3,isAdmin:true};
    else if(url.pathname==='/api/state')result={state};
+   else if(url.pathname==='/api/class-board')result={groups:state.groups};
+   else if(url.pathname==='/api/admin/access')result={teachers:[{id:1,username:'audit_teacher',is_admin:1}],classes:[]};
    else if(url.pathname==='/api/lesson-plan')result={published,job,fields,resources};
    else if(url.pathname==='/api/lesson-plan/current')result={currentLesson:state.currentLesson};
    else if(url.pathname==='/api/runtime')result={database:{healthy:true,sizeBytes:1024},data:{events:0,states:1,sessions:1,groups:3,files:0},ai:{configured:false,freeAiConfigured:false,calls:0,failedCalls:0},security:{sessionSeconds:3600},environment:'test'};
@@ -98,7 +104,7 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
    teachingUnit:'三年级《数据的整理和表示》、四年级下册第三单元《小数乘法》',
    projectSummary:'本课时为方案探究制作阶段，引导学生整理前期收集的奖品偏好、价格等数据，用制表的方法整理数据并进行简单分析，结合奖品价格、折扣活动计算不同采购方案的总价，绘制数据分析对照表，运用列表策略对比筛选出最实惠的奖品购买方案，形成各组的初步购买方案。',
    learningObjectives:'知识目标：学会用制表的方法整理数据并进行简单分析，掌握小数相关的价格计算方法，理解列表策略在优化采购方案中的作用。\n能力目标：能够独立完成多套采购方案的总价计算，通过对比分析筛选出符合预算的最优采购方案，提升数据分析与综合应用知识解决问题的能力。'}};
-  let audited=0;
+  let audited=0;const typographyIssues=[];
   for(const viewport of [{width:1440,height:1000},{width:900,height:1100},{width:390,height:844}]){
    await page.setViewportSize(viewport);
    for(const role of ['student','teacher']){auditRole=role;for(const file of fs.readdirSync(path.join(root,role)).filter(x=>x.endsWith('.html'))){
@@ -134,11 +140,12 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
      const name='maple-student-dashboard-'+viewport.width+'.png';await page.screenshot({path:path.join(os.tmpdir(),name),fullPage:true});
     }
     const typeOutliers=await page.evaluate(()=>[...document.querySelectorAll('body *')].filter(el=>el.offsetParent!==null&&[...el.childNodes].some(node=>node.nodeType===3&&node.textContent.trim())).map(el=>({tag:el.tagName,className:el.className,size:parseFloat(getComputedStyle(el).fontSize)})).filter(item=>item.size<12||item.size>42));
-    assert.deepEqual(typeOutliers,[],role+'/'+file+' typography must stay on the readable scale at '+viewport.width);
+    if(typeOutliers.length)typographyIssues.push({page:role+'/'+file,width:viewport.width,elements:typeOutliers});
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),role+'/'+file+' must not overflow at '+viewport.width);audited++;
    }}
   }
   assert.deepEqual(errors,[]);
+  assert.deepEqual(typographyIssues,[],'visible text must stay on the readable scale');
   console.log('Rendered teacher/student pages:',audited);
   console.log('PASS: 12 metadata fields, autosaved drafts, period switching, publication, failure/retry, teacher/student inline preview, live withdrawal, responsive layout');
  }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve))}

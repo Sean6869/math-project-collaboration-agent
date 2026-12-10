@@ -167,13 +167,13 @@ def classes_for(app, session=None):
 
 def can_project(app, session, project_id):
     with app.database() as db:
-        row = db.execute('SELECT c.id,c.teacher_id FROM project_classes p JOIN school_classes c ON c.id=p.class_id WHERE p.project_id=?', (project_id,)).fetchone()
+        row = db.execute('SELECT c.id,c.teacher_id,c.group_count FROM project_classes p JOIN school_classes c ON c.id=p.class_id WHERE p.project_id=?', (project_id,)).fetchone()
     if not row:
         return False
     if session['role']=='student':
         # 学生登录码绑定教师，而不是某一个班级；登录后可从该教师创建的
         # 项目中选择。项目是否发布是课堂阶段控制，不应让项目选择页变空。
-        return row['teacher_id']==session.get('teacherId')
+        return row['teacher_id']==session.get('teacherId') and 1 <= int(session.get('groupId') or 0) <= row['group_count']
     return bool(session.get('isAdmin') or row['teacher_id']==session.get('teacherId'))
 
 
@@ -322,7 +322,12 @@ def resize(app, cid, count, codes=None):
 def login(app, handler, body):
     if not app.is_initialized():
         raise ValueError('平台尚未初始化')
-    role=body.get('role');client=(handler.client_address[0],role,str(body.get('classId','')),str(body.get('groupId') if role=='student' else body.get('username','')))
+    role=body.get('role')
+    if role not in ('teacher','student'):
+        raise ValueError('请选择有效的登录端')
+    try: login_group=int(body.get('groupId') or 0)
+    except (ValueError,TypeError): login_group=0
+    client=(handler.client_address[0],role,str(login_group) if role=='student' else str(body.get('username','')).strip())
     with app.LOGIN_LOCK:
         failures=[stamp for stamp in app.LOGIN_FAILURES.get(client,[]) if time.time()-stamp<600]
         app.LOGIN_FAILURES[client]=failures
@@ -357,9 +362,11 @@ def login(app, handler, body):
             with app.LOGIN_LOCK:app.LOGIN_FAILURES.setdefault(client,[]).append(time.time())
             handler.json_response({'error':'学生登录码或小组选择不正确' if role=='student' else '教师账号或密码不正确'},401);return
         token=secrets.token_urlsafe(32)
-        session={'role':role,'classId':cid,'teacherId':teacher_id,'isAdmin':bool(role=='teacher' and teacher['is_admin'])}
+        session={'role':role,'classId':cid,'teacherId':teacher_id,'groupId':group,'isAdmin':bool(role=='teacher' and teacher['is_admin'])}
         projects=[r['id'] for r in db.execute('SELECT id FROM projects ORDER BY created_at DESC') if can_project(app,session,r['id']) and (role=='student' or not cid or db.execute('SELECT 1 FROM project_classes WHERE project_id=? AND class_id=?',(r['id'],cid)).fetchone())]
         selected=projects[0] if len(projects)==1 else None
+        if selected:
+            cid=db.execute('SELECT class_id FROM project_classes WHERE project_id=?',(selected,)).fetchone()[0]
         db.execute('INSERT INTO sessions(token_hash,role,teacher_id,group_no,expires_at,created_at,project_id,class_id) VALUES(?,?,?,?,?,?,?,?)',(app.token_hash(token),role,teacher_id,group,int(time.time())+app.SESSION_SECONDS,app.utc_now(),selected,cid or None))
     with app.LOGIN_LOCK:app.LOGIN_FAILURES.pop(client,None)
     CLASS_CONTEXT.set(cid);app.PROJECT_CONTEXT.set(selected or '')

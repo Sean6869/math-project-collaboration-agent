@@ -53,6 +53,17 @@ const { chromium } = require('playwright');
    await page.locator('[data-save-ai]').waitFor();
    assert.equal(await page.locator('.ai-message.assistant').count(), 1);
   }
+  // Old stored image URLs cannot turn into executable or external links.
+  const legacy = (await (await context.request.get(base + '/api/state')).json()).state;
+  const math = legacy.freeAi.conversations.find(item => item.assistant === 'math');
+  math.messages.push({role: 'assistant', kind: 'image', content: '旧图片',
+   file: {id: 'legacyimage', url: 'javascript:window.unsafeImageLink=true'}});
+  const legacyState = route => route.fulfill({contentType: 'application/json', body: JSON.stringify({state: legacy})});
+  await page.route('**/api/state', legacyState);
+  await page.goto(base + '/student/ai.html?conversation=' + encodeURIComponent(math.id));
+  assert.equal(await page.locator('.ai-generated-image img').getAttribute('src'), '/api/ai/files/legacyimage');
+  assert.equal(await page.locator('.ai-generated-image a').getAttribute('href'), '/api/ai/files/legacyimage');
+  await page.unroute('**/api/state', legacyState);
   // Genuine provider errors stay visible and preserve the user's question.
   await page.route('**/api/ai/chat/stream', route => route.fulfill({
    contentType: 'text/event-stream', body: 'data: {"type":"error","message":"服务暂时不可用"}\n\n'

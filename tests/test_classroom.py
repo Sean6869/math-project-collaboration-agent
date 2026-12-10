@@ -19,6 +19,35 @@ import classroom
 
 
 class ClassroomTest(unittest.TestCase):
+    def test_workspace_save_cannot_rewrite_ai_usage_or_conversation_history(self):
+        with mock.patch.object(app, 'ark_free_chat', return_value=('请检查单位。', 1, 'ok', 'mock')):
+            self.assertEqual(self.req(self.student, '/api/ai/chat', {'prompt': '检查单位'})[0], 200)
+        state = self.state()
+        original = copy.deepcopy(state['freeAi'])
+        state['freeAi'] = {'usage': 0, 'conversations': [{'id': 'forged', 'messages': []}]}
+        state['workspace']['problem'] = '正常修改仍应保存'
+        status, result = self.req(self.student, '/api/state', {'state': state}, 'PUT')
+        self.assertEqual(status, 200, result)
+        saved = self.state()
+        self.assertEqual(saved['freeAi'], original)
+        self.assertEqual(saved['workspace']['problem'], '正常修改仍应保存')
+
+    def test_forged_group_number_cannot_attach_another_groups_file(self):
+        image = self.upload_image()
+        other = self.login(2)
+        state = self.state(other, group=2)
+        state['groupId'] = 1
+        state['workspace']['modelFiles'] = [image]
+        status, result = self.req(other, '/api/state', {'state': state}, 'PUT')
+        self.assertEqual(status, 400, result)
+        self.assertIn('不属于本组', result['error'])
+        status, uploaded = self.req(other, '/api/files', {'name': '本组草稿.txt', 'content': base64.b64encode(b'own work').decode()})
+        self.assertEqual(status, 200)
+        state['workspace']['modelFiles'] = [uploaded['file']['id']]
+        status, result = self.req(other, '/api/state', {'state': state}, 'PUT')
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['state']['groupId'], 2)
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()

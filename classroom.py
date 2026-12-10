@@ -109,7 +109,7 @@ def idempotent(fn):
     def run(handler, session, body):
         request_id = str(body.get('requestId', ''))[:100]
         app = sys.modules[handler.__class__.__module__]
-        project = app.PROJECT_CONTEXT.get()
+        project = app.data_project_id()
         group = session['groupId']
         with WRITE_LOCK:
             lock = HINT_LOCKS.setdefault((project, group), threading.RLock())
@@ -166,7 +166,7 @@ def immutable_records(app, old, new, actor, activity_stage=None):
     refs += [r.get('file', {}).get('id') for r in new.get('evidence', []) if isinstance(r, dict) and isinstance(r.get('file'), dict)]
     for file_id in filter(None, refs):
         with app.database() as db:
-            row = db.execute('SELECT id FROM files WHERE id=? AND group_no=? AND project_id=?', (file_id, group, app.PROJECT_CONTEXT.get())).fetchone()
+            row = db.execute('SELECT id FROM files WHERE id=? AND group_no=? AND project_id=?', (file_id, group, app.data_project_id())).fetchone()
         if not row:
             raise ValueError('附件不存在或不属于本组。')
     for name in ('thoughtHistory', 'roleAssignments', 'comparisonHistory', 'productHistory', 'evidenceHistory', 'fieldHistory'):

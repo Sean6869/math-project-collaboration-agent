@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 APP_DIR="${MAPLE_APP_DIR:-/opt/maple/app}"
+CONTAINER_NAME="${MAPLE_CONTAINER_NAME:-tencent-app-1}"
 COS_DESTINATION="${MAPLE_COS_DESTINATION:-}"
 if [[ -z "${COS_DESTINATION}" ]]; then
   echo "请设置 MAPLE_COS_DESTINATION，例如 cos://maple-backup/data/" >&2
@@ -15,7 +16,7 @@ fi
 cd "${APP_DIR}/deploy/tencent"
 BACKUP_DIR="$(mktemp -d /tmp/maple-backup.XXXXXX)"
 trap 'rm -rf -- "${BACKUP_DIR}"' EXIT
-docker compose exec -T app python - <<'PY' > "${BACKUP_DIR}/platform.db"
+docker exec -i "${CONTAINER_NAME}" python - <<'PY' > "${BACKUP_DIR}/platform.db"
 import os, sqlite3, sys, tempfile
 from contextlib import closing
 fd, backup_path = tempfile.mkstemp(suffix='.db')
@@ -29,10 +30,10 @@ finally:
     if os.path.exists(backup_path):
         os.unlink(backup_path)
 PY
-docker compose cp app:/app/data/uploads "${BACKUP_DIR}/uploads"
+docker cp "${CONTAINER_NAME}:/app/data/uploads" "${BACKUP_DIR}/uploads"
 for entry in account-encryption.key knowledge; do
-  if docker compose exec -T app test -e "/app/data/${entry}"; then
-    docker compose cp "app:/app/data/${entry}" "${BACKUP_DIR}/${entry}"
+  if docker exec "${CONTAINER_NAME}" test -e "/app/data/${entry}"; then
+    docker cp "${CONTAINER_NAME}:/app/data/${entry}" "${BACKUP_DIR}/${entry}"
   fi
 done
 coscli sync "${BACKUP_DIR}/" "${COS_DESTINATION}" -r --snapshot-path=/var/lib/maple-cos-snapshot

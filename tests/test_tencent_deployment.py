@@ -1,4 +1,9 @@
 from pathlib import Path
+import os
+import shlex
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 
@@ -6,6 +11,41 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TencentDeploymentTests(unittest.TestCase):
+    def test_cos_backup_targets_the_running_container_without_compose_labels(self):
+        bash = shutil.which('bash') or r'C:\Program Files\Git\bin\bash.exe'
+        if not Path(bash).is_file():
+            self.skipTest('Bash is unavailable')
+        temporary_root = ROOT / '.test-tmp'
+        temporary_root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=temporary_root) as folder:
+            workspace = Path(folder).resolve()
+            self.assertTrue(workspace.is_relative_to(temporary_root.resolve()))
+            (workspace / 'deploy' / 'tencent').mkdir(parents=True)
+            script = r'''
+docker() {
+  if [[ "$1" == exec ]]; then
+    shift
+    if [[ "$1" == -i ]]; then shift; fi
+    [[ "$1" == review-app ]] || return 33
+    if [[ "$2" == python ]]; then cat >/dev/null; printf 'database-snapshot'; fi
+  elif [[ "$1" == cp ]]; then
+    [[ "$2" == review-app:/app/data/* ]] || return 34
+    mkdir -p "$3"
+  else return 35; fi
+}
+coscli() {
+  [[ "$1" == sync && -s "${2}/platform.db" && -e "${2}/uploads" && -e "${2}/account-encryption.key" && -e "${2}/knowledge" ]] || return 36
+  printf 'BACKUP_OK\n'
+}
+mktemp() { command mktemp -d "${AUDIT_TEMP}/backup.XXXXXX"; }
+export -f docker coscli mktemp
+bash ''' + shlex.quote((ROOT / 'deploy/tencent/backup-to-cos.sh').as_posix())
+            environment = dict(os.environ, MAPLE_APP_DIR=workspace.as_posix(), AUDIT_TEMP=workspace.as_posix(),
+                               MAPLE_CONTAINER_NAME='review-app', MAPLE_COS_DESTINATION='cos://audit-fixture/')
+            result = subprocess.run([bash, '-c', script], env=environment, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+            self.assertIn(b'BACKUP_OK', result.stdout)
+
     def read(self, relative_path: str) -> str:
         return (ROOT / relative_path).read_text(encoding="utf-8")
 

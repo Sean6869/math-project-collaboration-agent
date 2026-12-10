@@ -593,12 +593,11 @@ def handle(app, handler, method, route):
             with app.database() as db:
                 published = app.state_get('project-plan')
                 allowed = {item.get('id') for item in ([published.get('supportMaterial')] if published.get('supportMaterial') else []) + list(published.get('supportResources') or [])}
-                if session['role'] == 'student' and material_id not in allowed:
-                    row = None
-                else:
-                    row = db.execute('SELECT name,source,NULL AS mime FROM course_material WHERE id=?', (material_id,)).fetchone()
-                    if not row:
-                        row = db.execute('SELECT name,source,mime FROM course_resources WHERE id=? AND (? OR owner=?)', (material_id, session['role'] == 'student', owner)).fetchone()
+                shared = material_id in allowed
+                row = db.execute('SELECT name,source,NULL AS mime FROM course_material WHERE id=? AND ?', (material_id, shared)).fetchone()
+                if not row:
+                    row = db.execute('SELECT name,source,mime FROM course_resources WHERE id=? AND (? OR (? AND owner=?))',
+                                     (material_id, shared, session['role'] == 'teacher', owner)).fetchone()
             if not row:
                 handler.json_response({'error': '课程材料已撤回或不存在'}, 404)
             else:
@@ -641,14 +640,19 @@ def handle(app, handler, method, route):
         elif method == 'DELETE' and route.startswith('/api/lesson-plan/resources/'):
             resource_id = route.rsplit('/', 1)[-1]
             with app.database() as db:
+                db.execute('BEGIN IMMEDIATE')
                 row = db.execute('SELECT id FROM course_resources WHERE id=? AND owner=?', (resource_id, owner)).fetchone()
                 if not row:
                     handler.json_response({'error': '课程材料不存在或无权删除'}, 404)
-                    return
+                    return True
+                for other in db.execute("SELECT data FROM states WHERE scope<>? AND (scope='project-plan' OR scope LIKE '%:project-plan')", (app.state_scope('project-plan'),)):
+                    if any(item.get('id') == resource_id for item in json.loads(other['data']).get('supportResources', [])):
+                        handler.json_response({'error': '该材料仍在其他项目中发布，请先取消对应项目的材料共享'}, 409)
+                        return True
                 db.execute('DELETE FROM course_resources WHERE id=? AND owner=?', (resource_id, owner))
-            published = app.state_get('project-plan')
-            published['supportResources'] = [item for item in published.get('supportResources', []) if item.get('id') != resource_id]
-            app.state_put('project-plan', published)
+                published = app.state_get('project-plan')
+                published['supportResources'] = [item for item in published.get('supportResources', []) if item.get('id') != resource_id]
+                app.state_put('project-plan', published, connection=db)
             handler.json_response({'ok': True})
         elif method == 'DELETE' and route.startswith('/api/lesson-plan/source/'):
             job_id = route.rsplit('/', 1)[-1]
@@ -656,7 +660,7 @@ def handle(app, handler, method, route):
                 row = db.execute('SELECT id FROM lesson_jobs WHERE id=? AND owner=?', (job_id, owner)).fetchone()
                 if not row:
                     handler.json_response({'error': '教案不存在或无权删除'}, 404)
-                    return
+                    return True
                 db.execute('DELETE FROM lesson_jobs WHERE id=? AND owner=?', (job_id, owner))
             published = app.state_get('project-plan')
             if (published.get('supportMaterial') or {}).get('id') == job_id:

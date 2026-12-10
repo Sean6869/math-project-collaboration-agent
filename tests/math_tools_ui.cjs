@@ -19,10 +19,11 @@ const root=path.resolve(__dirname,'..');
   for(const size of [{width:1440,height:900},{width:1100,height:720},{width:720,height:1100},{width:390,height:844}]){await board.setViewportSize(size);assert(await board.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2));assert(await board.locator('.class-board-card').last().isVisible())}
   await board.goto(base+'/teacher/group-situation.html');await board.locator('#groupCards').waitFor();assert.equal(await board.locator('#groupCards article').count(),12);
   await page.goto(base+'/student/class-board.html');await page.locator('.class-board-card').first().waitFor();assert.equal(await page.locator('.class-board-card').count(),12);
-  await page.route('https://www.desmos.com/api/v1.12/calculator.js**',route=>route.fulfill({contentType:'application/javascript',body:`const create=tool=>element=>{element.append(document.createElement('div'));return {getState:()=>({tool}),setState:()=>{},destroy:()=>element.replaceChildren()}};window.Desmos={GraphingCalculator:create('graph'),ScientificCalculator:create('scientific'),FourFunctionCalculator:create('four'),Geometry:create('geometry'),Calculator3D:create('threeD')}`}));
+  await page.route('https://www.desmos.com/api/v1.12/calculator.js**',route=>route.fulfill({contentType:'application/javascript',body:`const create=tool=>(element,options)=>{const input=document.createElement('input'),keypad=document.createElement('div');input.setAttribute('aria-label','测试公式输入');keypad.dataset.testKeypad='';keypad.textContent='数学键盘';keypad.style.cssText='position:absolute;bottom:0;left:0;height:160px;width:100%';keypad.hidden=true;input.onfocus=()=>{keypad.hidden=!(options.keypad&&options.keypadActivated)};element.append(input,keypad);return {getState:()=>({tool}),setState:()=>{},destroy:()=>element.replaceChildren()}};window.Desmos={GraphingCalculator:create('graph'),ScientificCalculator:create('scientific'),FourFunctionCalculator:create('four'),Geometry:create('geometry'),Calculator3D:create('threeD')}`}));
   await page.goto(base+'/student/dashboard.html');await page.locator('.dashboard-group-identity strong').waitFor();assert.equal(await page.locator('.dashboard-group-identity strong').textContent(),'1组');
   await page.goto(base+'/student/math-tools.html');await page.locator('#desmosCalculator[data-desmos-ready="true"]').waitFor();
-  for(const size of [{width:1440,height:900},{width:820,height:1180},{width:390,height:844}]){await page.setViewportSize(size);assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2));assert.equal(await page.locator('.desmos-tool-switch').evaluate(e=>new Set([...e.children].map(x=>x.offsetTop)).size),1)}
+  for(const size of [{width:1440,height:900},{width:1100,height:720},{width:820,height:1180},{width:390,height:844}]){await page.setViewportSize(size);await page.locator('[aria-label="测试公式输入"]').blur();await page.locator('[aria-label="测试公式输入"]').click();await page.waitForFunction(()=>document.querySelector('#desmosCalculator').getBoundingClientRect().bottom<=innerHeight-8);assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2));assert.equal(await page.locator('.desmos-tool-switch').evaluate(e=>new Set([...e.children].map(x=>x.offsetTop)).size),1)}
+  await page.locator('[aria-label="测试公式输入"]').click();assert(await page.locator('[data-test-keypad]').isVisible(),'focusing a formula must open the keypad even in desktop browser mode');
   assert.equal(await page.locator('iframe').count(),0);
   assert.equal(await page.locator('button[data-desmos-tool]').count(),5);
   assert((await page.locator('.top-account>.pill').innerText()).startsWith('4班 ·'));
@@ -40,8 +41,15 @@ const root=path.resolve(__dirname,'..');
   await page.waitForFunction(()=>document.querySelector('[data-nav-key="stage-2"]')!==null,null,{timeout:15000});
   assert.equal((await (await student.request.get(base+'/api/state')).json()).state.currentStage,2);
   assert((await page.locator('.top-account>.pill').innerText()).startsWith('4班 ·'));
+  const state=(await (await teacher.request.get(base+'/api/state')).json()).state;
+  assert((await teacher.request.post(base+'/api/classroom/advance',{data:{revision:state._classRevision}})).ok());
+  await page.goto(base+'/student/stage3-graph.html');
+  await page.locator('#desmosCalculator[data-desmos-ready="true"]').waitFor();
+  await page.locator('[aria-label="测试公式输入"]').click();
+  assert(await page.locator('[data-test-keypad]').isVisible());
+  await page.waitForFunction(()=>document.querySelector('#desmosCalculator').getBoundingClientRect().bottom<=innerHeight-8);
   assert.deepEqual(errors,[]);
   await controls.close();
-  console.log('PASS: five Desmos tools, removed embed, class labels, group identity and responsive layout');
+  console.log('PASS: five Desmos tools, keyboard activation and viewport fit on both tool pages, class labels and group identity');
  }finally{if(browser)await browser.close();const exited=once(child,'exit');child.stdin.end();await exited}
 })().catch(error=>{console.error(error);process.exitCode=1});

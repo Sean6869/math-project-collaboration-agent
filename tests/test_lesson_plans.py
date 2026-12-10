@@ -66,6 +66,15 @@ def new_template_word_file():
 
 
 class LessonPlanTest(unittest.TestCase):
+    def test_missing_delete_target_is_handled_once_by_the_lesson_router(self):
+        for route in ('/api/lesson-plan/resources/missing', '/api/lesson-plan/source/missing'):
+            with self.subTest(route=route):
+                handler = mock.Mock(path=route)
+                handler.require_session.return_value = {'role': 'teacher', 'teacherId': 1}
+                self.assertIs(plans.handle(app, handler, 'DELETE', route), True)
+                self.assertEqual(handler.json_response.call_args.args[1], 404)
+                handler.json_response.assert_called_once()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.paths = app.DATA_DIR, app.UPLOAD_DIR, app.DB_PATH, app.SETUP_TOKEN_FILE

@@ -138,7 +138,7 @@ CLASS_KEYS = {
 GROUP_KEYS = {
     "groupId", "roles", "roleRound", "stageSubmitted", "stageTimes",
     "workspace", "versions", "evidence", "viewpoints", "comparisonAi", "firstThoughts",
-    "debate", "product", "events", "questionTree", "graphConfig", "checklist", "preparationChecks", "freeAi", "mathTools", "thoughtMeta", "thoughtHistory", "roleAssignments", "comparison", "comparisonHistory", "productHistory", "evidenceHistory", "fieldHistory",
+    "debate", "product", "events", "questionTree", "graphConfig", "checklist", "preparationChecks", "mathTools", "thoughtMeta", "thoughtHistory", "roleAssignments", "comparison", "comparisonHistory", "productHistory", "evidenceHistory", "fieldHistory",
 }
 HINT_POLICY_DEFAULT = {"L1": 20, "L2": 10, "L3": 5, "L4": 2}
 HINT_LEVEL_NAMES = {1: "定位", 2: "拆解", 3: "局部示范", 4: "教师介入"}
@@ -167,10 +167,16 @@ class UpstreamServiceError(ValueError):
         self.status = status
 
 
+def data_project_id() -> str:
+    project = PROJECT_CONTEXT.get()
+    classroom_id = accounts.CLASS_CONTEXT.get()
+    return project or (f'class:{classroom_id}' if classroom_id and classroom_id != 'default' else '')
+
+
 def database() -> sqlite3.Connection:
     db = sqlite3.connect(DB_PATH, timeout=20, factory=ClosingConnection)
     try:
-        db.create_function("current_project", 0, lambda: PROJECT_CONTEXT.get())
+        db.create_function("current_project", 0, data_project_id)
         db.create_function("current_class", 0, lambda: accounts.CLASS_CONTEXT.get())
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
@@ -2454,7 +2460,12 @@ class Handler(SimpleHTTPRequestHandler):
             self.json_response({"error": "没有执行此操作的权限"}, HTTPStatus.FORBIDDEN)
             return None
         project_id = session.get("projectId")
-        if not project_id and urlparse(self.path).path not in ("/api/projects", "/api/logout", "/api/admin/access", "/api/state/reset", "/api/classes"):
+        path = urlparse(self.path).path
+        account_routes = ("/api/projects", "/api/logout", "/api/admin/access", "/api/classes", "/api/student-login-code")
+        if not project_id and not session.get("classId") and path not in account_routes:
+            self.json_response({"error": "请先选择项目。"}, HTTPStatus.CONFLICT)
+            return None
+        if not project_id and path not in (*account_routes, "/api/state/reset"):
             with database() as db:
                 has_projects = any(accounts.can_project(sys.modules[__name__], session, row[0]) for row in db.execute("SELECT id FROM projects"))
             if has_projects:
@@ -2602,7 +2613,11 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             query = parse_qs(route.query)
             count = group_count()
-            group = session.get("groupId") or int(query.get("group", ["1"])[0])
+            try:
+                group = int(session.get("groupId") or query.get("group", ["1"])[0])
+            except (TypeError, ValueError):
+                self.json_response({"error": "小组编号无效"}, HTTPStatus.BAD_REQUEST)
+                return
             group = max(1, min(count, int(group)))
             self.json_response({"state": merged_state(group, monitoring=session["role"] == "teacher"), "role": session["role"]})
             return
@@ -2874,11 +2889,11 @@ class Handler(SimpleHTTPRequestHandler):
                 session = self.require_session("teacher")
                 if session:
                     with database() as db:
-                        selected = str(session.get("projectId") or "")
-                        if selected:
-                            db.execute("DELETE FROM states WHERE scope LIKE ?", (f"project:{selected}:%",))
+                        prefix = state_scope('')
+                        if prefix:
+                            db.execute("DELETE FROM states WHERE substr(scope,1,?)=?", (len(prefix), prefix))
                         else:
-                            db.execute("DELETE FROM states WHERE scope NOT LIKE 'project:%'")
+                            db.execute("DELETE FROM states WHERE scope IN ('class','project-plan','broadcast') OR scope GLOB 'group:[0-9]*'")
                     self.json_response({"ok": True})
             else:
                 self.json_response({"error": "接口不存在"}, HTTPStatus.NOT_FOUND)
@@ -2996,8 +3011,13 @@ class Handler(SimpleHTTPRequestHandler):
                 self.json_response({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
         count = group_count()
-        group = int(session.get("groupId") or incoming.get("groupId") or 1)
+        try:
+            group = int(session.get("groupId") or incoming.get("groupId", 1))
+        except (TypeError, ValueError):
+            self.json_response({"error": "小组编号无效"}, HTTPStatus.BAD_REQUEST)
+            return
         group = max(1, min(count, group))
+        incoming["groupId"] = group
         group_state = state_get(f"group:{group}")
         class_snapshot = state_get("class")
         if (incoming.get("_revision") != classroom.revision(group_state)) or (session["role"] == "teacher" and incoming.get("_classRevision") != classroom.revision(class_snapshot)):
