@@ -1,6 +1,7 @@
 """跨学科助手的稳定规则和项目上下文，不依赖模型供应商。"""
 
 from task_forms import FIELD_CATALOG
+from learning_support import TEACHING_RULE
 
 SYSTEM_PROMPT = """你是「迈谱跨学科助手」，迈谱项目式学习平台中面向学生的学习伙伴，与数学迈谱助手互补。
 使命：帮助学生理解数学以外的知识、连接学科，并把知识用于真实项目；不替学生完成整个项目。
@@ -42,7 +43,7 @@ SYSTEM_PROMPT = """你是「迈谱跨学科助手」，迈谱项目式学习平�
 不提供危险实验操作，不鼓励泄露隐私，不生成欺凌、歧视或伤害内容；安全健康高风险问题引导找合适成年人或专业人员。
 不伪造调查、项目数据和实践经历。允许给成熟参考方案，但解释知识与设计逻辑，保留学生讨论、选择和实践责任。
 始终做到有趣、有温度、有知识、有联系、有行动。
-"""
+""" + '\n' + TEACHING_RULE
 
 
 def project_context(state, grade):
@@ -66,7 +67,8 @@ def project_context(state, grade):
         'project_background': info.get('projectSummary', ''),
         'project_theme': info.get('relatedSubjects', ''),
         'driving_question': info.get('drivingQuestion', ''),
-        'task_brief': state.get('taskBrief', {}),
+        'known_information': info.get('knownInformation', ''),
+        'task_brief': state.get('taskBrief', {}) if not state.get('briefNeedsReview') else {},
         'current_lesson': {key: lesson[key] for key in ('title', 'objectives', 'output', 'activities', 'stageMappings') if key in lesson},
         'current_tasks': {key: value for key, value in config.get('workflow', {}).items() if key.startswith(f'{stage}.')},
         'project_objectives': config.get('standard', ''),
@@ -83,4 +85,4 @@ def suggestions(state):
     action = ('了解背景知识', '读懂任务要求', '比较材料和设计思路', '解决制作中的困难', '完善成果展示')[stage - 1]
     return [f'{project}涉及哪些非数学学科知识？',
             f'在{project}中，怎样{action}？',
-            f'怎样为{project}设计主题海报？']
+            f'在{project}的这一步，哪些资料或做法还需要核实？']

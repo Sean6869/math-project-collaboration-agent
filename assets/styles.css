@@ -791,3 +791,5 @@ input[data-camera-ready][hidden]{display:none!important}
  .help-levels{grid-template-columns:minmax(0,1fr)}
  .help-level{min-height:88px}
 }
+
+.work-feedback-answer{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}

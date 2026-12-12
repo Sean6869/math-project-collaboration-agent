@@ -5,6 +5,47 @@ window.MPT_CLASSROOM=function(C){
  const $=id=>document.getElementById(id),session=()=>C.session(),value=id=>$(id)?.value?.trim()||'';
  const sub=['先看任务和分工','弄清问题和条件','用数学设计方案','一起比较并修改','展示理由，回顾收获'];
  const localTime=displayDateTime;
+ const feedbackPages={'student-stage2-understanding':['understanding'],'student-stage3-model':['model'],'student-workspace':['model'],'student-stage4-evidence':['evidence:'],'student-stage3-graph':['representation'],'student-stage5-product':['product'],'student-math-tools':['representation']};
+ const reviewing=new Map();let feedbackQueue=Promise.resolve();
+ const visibleFeedback=s=>{const page=document.body.dataset.page,keys=page==='student-workspace'&&!s.versions?.length?['understanding']:feedbackPages[page]||[];return (s.workFeedback?.targets||[]).filter(item=>keys.some(key=>item.key===key||key.endsWith(':')&&item.key.startsWith(key)))};
+ function drawFeedback(){
+  const s=load(),targets=visibleFeedback(s);if(!targets.length)return;
+  let panel=$('workFeedback');if(!panel){panel=document.createElement('section');panel.id='workFeedback';panel.className='card mt16';document.querySelector('.main')?.append(panel)}
+  panel.innerHTML='<h2>已保存作品的修改反馈</h2>'+targets.map(target=>{
+   const items=(s.workFeedback.items||[]).filter(item=>item.key===target.key),status=reviewing.get(target.key+':'+target.fingerprint),enabled=s.aiOpen&&s.freeAiEnabled&&!s.stagePaused;
+   return `<article class="task"><h3>${esc(target.title)}</h3>${items.map((item,i)=>`<details ${i===items.length-1?'open':''}><summary>V${item.version}反馈 · ${esc(localTime(item.time))}</summary><div class="ai-message-body">${C.renderAiText(item.answer)}</div></details>`).join('')}${!target.reviewed?`<p role="status">${esc(status?.message||(!enabled?'作品已保存，教师暂未开放AI反馈。':'这版内容已保存，可以请AI给出修改建议。'))}</p><button class="btn sm" type="button" data-review-key="${esc(target.key)}" ${status?.busy||!enabled?'disabled':''}>${status?.busy?'正在评价…':status?'重新评价':'评价已保存的V'+target.version}</button>`:''}</article>`;
+  }).join('');
+  panel.querySelectorAll('[data-review-key]').forEach(button=>button.onclick=()=>queueFeedback(targets.find(item=>item.key===button.dataset.reviewKey)));
+ }
+ function queueFeedback(target){
+  const token=target.key+':'+target.fingerprint;if(reviewing.get(token)?.busy)return;
+  reviewing.set(token,{busy:true,message:'作品已保存，正在生成修改反馈…'});drawFeedback();
+  feedbackQueue=feedbackQueue.then(async()=>{
+   try{
+    const result=await api('/api/ai/work-review',{method:'POST',body:JSON.stringify({key:target.key,fingerprint:target.fingerprint})});
+    const feedback=load().workFeedback;
+    feedback.items=[...feedback.items.filter(item=>item.key!==result.review.key||item.fingerprint!==result.review.fingerprint),result.review];
+    const current=feedback.targets.find(item=>item.key===target.key);if(current?.fingerprint===target.fingerprint)current.reviewed=true;
+    reviewing.delete(token);
+   }catch(error){reviewing.set(token,{busy:false,message:error.message})}
+   drawFeedback();
+  });
+ }
+ function reviewSaved(before,after){
+  if(session().role!=='student'||C.preview()||!after.aiOpen||!after.freeAiEnabled||after.stagePaused)return;
+  visibleFeedback(after).filter(item=>!item.reviewed&&!(before.workFeedback?.targets||[]).some(old=>old.key===item.key&&old.fingerprint===item.fingerprint)).forEach(queueFeedback);
+ }
+ function scaleCheck(){
+  modal('比例换算检查',`<form id="scaleCheckForm" data-transient><p>比例统一写成“图上 ∶ 实际”，先核对单位，再检查自己的换算。</p><div class="grid cols-2"><div class="field"><label for="scaleA">图上比例数</label><input id="scaleA" type="number" min="0" step="any" placeholder="例如 1" required></div><div class="field"><label for="scaleB">实际比例数</label><input id="scaleB" type="number" min="0" step="any" placeholder="例如 4" required></div><div class="field"><label for="scaleKind">检查什么？</label><select id="scaleKind"><option value="1">长度</option><option value="2">面积</option></select></div><div class="field"><label for="scaleActual">实际数值</label><input id="scaleActual" type="number" min="0" step="any" required></div><div class="field"><label for="scaleActualUnit">实际单位（面积时为平方单位）</label><select id="scaleActualUnit"><option value="1">毫米</option><option value="10" selected>厘米</option><option value="1000">米</option><option value="1000000">千米</option></select></div><div class="field"><label for="scaleDrawUnit">图上单位（面积时为平方单位）</label><select id="scaleDrawUnit"><option value="1">毫米</option><option value="10" selected>厘米</option><option value="1000">米</option><option value="1000000">千米</option></select></div></div><div class="field mt12"><label for="scaleAttempt">我换算的图上数值（可不填）</label><input id="scaleAttempt" type="number" min="0" step="any"></div><button class="btn primary mt12" type="submit">检查换算</button><p id="scaleResult" role="status" class="work-feedback-answer"></p></form>`,{transient:true});
+  $('scaleCheckForm').onsubmit=event=>{
+   event.preventDefault();const a=Number(value('scaleA')),b=Number(value('scaleB')),actual=Number(value('scaleActual')),dimension=Number(value('scaleKind')),attempt=value('scaleAttempt'),unit=Number(value('scaleActualUnit'))/Number(value('scaleDrawUnit'));
+   if(![a,b,actual].every(Number.isFinite)||a<=0||b<=0||actual<0){$('scaleResult').textContent='比例数必须大于0，实际数值不能小于0。';return}
+   const k=a/b,result=actual*Math.pow(k*unit,dimension),format=n=>Number(n.toPrecision(8)).toLocaleString('zh-CN',{maximumFractionDigits:8}),label=$('scaleDrawUnit').selectedOptions[0].textContent+(dimension===2?'²':'');
+   if(!Number.isFinite(result)){$('scaleResult').textContent='数值过大，请核对比例和单位。';return}
+   const correct=attempt!==''&&Math.abs(Number(attempt)-result)<=Math.max(1,Math.abs(result))*1e-6;
+   $('scaleResult').textContent=(attempt===''?'换算结果：':correct?'你的换算一致：':'你的换算还不一致，请检查比例方向和单位：')+format(result)+' '+label+`。\n长度倍率为 ${format(k)}，面积倍率为 ${format(k*k)}；面积不能直接乘长度倍率。`;
+  };
+ }
  function fieldSpec(id){
   const key=id.replace(/^compare-\d+-/,'compare-');
   return load().fieldCatalog?.find(spec=>spec.id===key)||{};
@@ -97,7 +138,7 @@ window.MPT_CLASSROOM=function(C){
   $('saveModelNew').onclick=async()=>{
    if(number>1&&s.teacherConfig?.fieldRules?.modelReason?.required===true&&!value('modelReason')){toast('请填写这次改了什么');return}
    let files=[];try{if($('modelPhoto').files.length)files=await uploadEvidenceFiles([...$('modelPhoto').files])}catch(error){toast(error.message);return}
-   const x=deepClone(load());x.workspace.quantityRows=[...document.querySelectorAll('#quantityRows tr')].map(row=>Object.fromEntries([...row.querySelectorAll('[data-quantity]')].map(el=>[el.dataset.quantity,el.value.trim()]))).filter(row=>Object.values(row).some(Boolean));x.workspace.variables=x.workspace.quantityRows.map(row=>[row.name,row.symbol,row.meaning,row.unit,row.source].filter(Boolean).join(' · ')).join('\n');x.workspace.conditionChecks=[...document.querySelectorAll('[data-model-condition]')].map(el=>el.checked);x.workspace.relation=value('modelRelation').replaceAll('＝','=').replaceAll('−','-');x.workspace.constraints=value('modelConditions');x.workspace.revisionReason=value('modelReason');x.workspace.modelFiles=[...(w.modelFiles||[]),...files.map(f=>f.id)];x.workspace.model=x.workspace.relation|| (x.workspace.modelFiles.length?'纸笔方案':'');
+   const x=deepClone(load());x.workspace.quantityRows=[...document.querySelectorAll('#quantityRows tr')].map(row=>Object.fromEntries([...row.querySelectorAll('[data-quantity]')].map(el=>[el.dataset.quantity,el.value.trim()]))).filter(row=>Object.values(row).some(Boolean));x.workspace.variables=x.workspace.quantityRows.map(row=>[row.name,row.symbol,row.meaning,row.unit,row.source].filter(Boolean).join(' · ')).join('\n');x.workspace.conditionChecks=[...document.querySelectorAll('[data-model-condition]')].map(el=>el.checked);x.workspace.relation=value('modelRelation').replaceAll('＝','=').replaceAll('−','-');x.workspace.constraints=value('modelConditions');x.workspace.revisionReason=value('modelReason');x.workspace.modelFiles=files.length?files.map(f=>f.id):(w.modelFiles||[]);x.workspace.model=x.workspace.relation|| (x.workspace.modelFiles.length?'纸笔方案':'');
    if(await save(x)){toast(`${load().versions.at(-1)?.v||'方案'}已保存`);model()}
   };
  }
@@ -370,6 +411,8 @@ window.MPT_CLASSROOM=function(C){
   if(id==='teacher-project'){teacherConfig();fieldConfig()}
   if(id==='student-governance')learningHistory(true);
   if(id.startsWith('student-')){
+   if(document.querySelector('.main > .page-head')&&!$('openScaleCheck')){appendPageAction('<button class="btn" id="openScaleCheck" type="button">比例换算检查</button>');$('openScaleCheck').onclick=scaleCheck}
+   drawFeedback();
    const taskPages={'student-stage1-materials':'1.0','student-stage1-roles':'1.2','student-stage2-understanding':'2.2','student-stage2-question-tree':'2.3','student-stage3-model':'3.2','student-stage3-graph':'3.3','student-stage3-check':'3.3','student-stage3-compare':new URLSearchParams(location.search).get('stage')==='4'?'4.2':'3.3','student-stage4-evidence':'4.1','student-stage4-discussion':'4.2','student-stage5-product':'5.2','student-stage5-rehearsal':'5.1','student-stage5-reflection':'5.3'},taskKey=taskPages[id],next=s.teacherConfig?.workflow?.[taskKey]?.next;
    if(next){const link=document.createElement('a');link.className='btn primary';link.href=next;link.textContent='进入下一步';link.onclick=event=>{const [stage,task]=taskKey.split('.').map(Number);if(!C.stageTaskReady(load(),stage,task)){event.preventDefault();toast('请先保存并完成当前任务')}};appendPageAction(link)}
   }
@@ -378,7 +421,7 @@ window.MPT_CLASSROOM=function(C){
   if(id.startsWith('student-')&&!document.querySelector('.main > .page-head a[href="ai.html"]'))appendPageAction('<a class="btn" href="ai.html">问问迈谱助手</a>');
   if(id==='student-ai'){
    const free=s.freeAi||{},used=Number(free.usage||0),quota=Number(s.freeAiQuota||30);document.querySelector('.page-head')?.insertAdjacentHTML('afterend',`<div class="toolbar">总额度 ${quota} · 已使用 ${used} · 剩余 ${Math.max(0,quota-used)}</div>`);
-   const composer=document.querySelector('.ai-composer');if(composer&&!$('aiBoundaries'))composer.insertAdjacentHTML('beforebegin',`<div id="aiBoundaries" class="toolbar">${(new URLSearchParams(location.search).get('assistant')==='interdisciplinary'?s.interdisciplinarySuggestions:['帮我读懂这个条件','检查我的式子有没有漏掉单位','提醒我下一步该想什么']).map(t=>`<button class="btn sm" type="button" data-safe-question="${esc(t)}">${esc(t)}</button>`).join('')}</div>`);
+   const composer=document.querySelector('.ai-composer');if(composer&&!$('aiBoundaries'))composer.insertAdjacentHTML('beforebegin',`<p>${s.aiOpen&&s.freeAiEnabled?'本阶段可用：'+esc(s.stageHelp?.goal||sub[s.currentStage-1])+'。先发已有尝试，再选择提示或检查。':'教师已暂停AI，可以先自己尝试或向老师求助。'}</p><div id="aiBoundaries" class="toolbar">${(new URLSearchParams(location.search).get('assistant')==='interdisciplinary'?s.interdisciplinarySuggestions:s.stageHelp?.questions||['帮我读懂这个条件','检查我的式子有没有漏掉单位','提醒我下一步该想什么']).map(t=>`<button class="btn sm" type="button" data-safe-question="${esc(t)}">${esc(t)}</button>`).join('')}</div>`);
    const params=new URLSearchParams(location.search);if(params.has('prompt')){$('aiPrompt').value=[params.get('field')?'当前填写项：'+(s.fieldCatalog?.find(item=>item.id===params.get('field'))?.title||params.get('field')):'',params.get('prompt')].filter(Boolean).join('\n')}
    document.querySelectorAll('[data-safe-question]').forEach(b=>b.onclick=()=>{$('aiPrompt').value=b.dataset.safeQuestion;$('aiPrompt').focus()});
    if(!s.freeAiEnabled||!s.aiOpen){$('sendAi')?.setAttribute('disabled','');if($('aiPrompt'))$('aiPrompt').placeholder='请向老师求助'}
@@ -419,5 +462,5 @@ window.MPT_CLASSROOM=function(C){
   if(['student-stage2-understanding','student-stage3-compare','student-stage5-product'].includes(id)&&!$('roleReminder')&&s.roleAssignments?.at(-1)?.stage!==s.currentStage)document.querySelector('.main')?.insertAdjacentHTML('afterbegin',`<div class="toolbar" id="roleReminder"><a class="btn sm" href="group.html">确认本阶段分工</a><button class="btn sm" type="button" id="dismissRoles">收起</button></div>`);
   if($('dismissRoles'))$('dismissRoles').onclick=()=>$('roleReminder').remove();
  }
- return {decorate,decorateFields,pages:{'student-stage1-materials':materials,'student-stage2-understanding':understanding,'student-stage2-question-tree':questions,'student-stage4-discussion':discussion,'student-stage4-evidence':evidence,'student-stage5-reflection':reflection,'student-stage3-model':model,'student-stage3-compare':compare,'student-history':learningHistory,'student-group':roles,'teacher-evaluation':evaluation,'teacher-stages':stages,'teacher-group-situation':groups,'teacher-group-detail':readonly,'teacher-evaluation-evidence':readonly,'teacher-queue':queue,'teacher-report':report,'teacher-template':templates}};
+ return {decorate,decorateFields,reviewSaved,pages:{'student-stage1-materials':materials,'student-stage2-understanding':understanding,'student-stage2-question-tree':questions,'student-stage4-discussion':discussion,'student-stage4-evidence':evidence,'student-stage5-reflection':reflection,'student-stage3-model':model,'student-stage3-compare':compare,'student-history':learningHistory,'student-group':roles,'teacher-evaluation':evaluation,'teacher-stages':stages,'teacher-group-situation':groups,'teacher-group-detail':readonly,'teacher-evaluation-evidence':readonly,'teacher-queue':queue,'teacher-report':report,'teacher-template':templates}};
 };

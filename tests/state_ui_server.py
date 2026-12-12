@@ -2,6 +2,7 @@
 import sys
 import tempfile
 import threading
+import os
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -17,6 +18,8 @@ with tempfile.TemporaryDirectory(prefix="maple-state-test-") as directory:
     with app.database() as db:
         db.execute("UPDATE teachers SET student_login_code='9512' WHERE username='state_teacher'")
     app.state_put("class", {"project": "状态回归项目", "currentStage": 1, "aiOpen": True, "teacherConfig": {"staticHints": ["打开任务理解表填写已知信息", "静态提示二", "静态提示三"]}})
+    if os.environ.get('MPT_TEST_WORK_FEEDBACK') == '1':
+        app.ark_free_chat = lambda state, group, prompt, history: ('已符合：保存了自己的方案。需修改：检查照片中的单位。下一步：自己核对单位后修改。', 1, 'ok', 'test-feedback')
     server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
     app.Handler.log_message = lambda *args: None
     thread = threading.Thread(target=server.serve_forever, daemon=True)
