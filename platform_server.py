@@ -2458,6 +2458,9 @@ class Handler(SimpleHTTPRequestHandler):
         host = self.headers.get("Host", "").split(":", 1)[0].strip("[]").lower()
         return host not in {"127.0.0.1", "localhost", "::1"}
 
+    def context_changed(self) -> None:
+        self.json_response({"error": "当前项目或小组已切换，请回到原项目和小组后再保存。", "code": "context_changed"}, HTTPStatus.CONFLICT)
+
     def require_session(self, role: str | None = None) -> dict | None:
         session = self.current_session()
         if not session:
@@ -2469,6 +2472,11 @@ class Handler(SimpleHTTPRequestHandler):
         project_id = session.get("projectId")
         path = urlparse(self.path).path
         account_routes = ("/api/projects", "/api/logout", "/api/admin/access", "/api/classes", "/api/student-login-code")
+        # Tabs share a session cookie, but each form belongs to the project it opened.
+        scope = self.headers.get("X-Maple-Scope")
+        if scope and path not in account_routes and scope != f"{project_id or ''}:{session['groupId'] or ''}":
+            self.context_changed()
+            return None
         if not project_id and not session.get("classId") and path not in account_routes:
             self.json_response({"error": "请先选择项目。"}, HTTPStatus.CONFLICT)
             return None
@@ -2915,6 +2923,7 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError as exc:
             self.json_response({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
+    @classroom.serialized
     def do_DELETE(self) -> None:
         PROJECT_CONTEXT.set("")
         accounts.CLASS_CONTEXT.set("")
@@ -2936,61 +2945,54 @@ class Handler(SimpleHTTPRequestHandler):
         with database() as db:
             if session["role"] == "student":
                 row = db.execute(
-                    "SELECT original_name,stored_name FROM files WHERE id=? AND project_id=current_project() AND uploaded_by IN ('student-evidence','student-math-stage','student-math-lab') AND group_no=?",
+                    "SELECT original_name,stored_name,group_no,uploaded_by FROM files WHERE id=? AND project_id=current_project() AND uploaded_by IN ('student-evidence','student-math-stage','student-math-lab') AND group_no=?",
                     (file_id, session["groupId"]),
                 ).fetchone()
             else:
                 row = db.execute(
-                    "SELECT original_name,stored_name FROM files WHERE id=? AND project_id=current_project() AND uploaded_by<>'builtin-knowledge'",
+                    "SELECT original_name,stored_name,group_no,uploaded_by FROM files WHERE id=? AND project_id=current_project() AND uploaded_by<>'builtin-knowledge'",
                     (file_id,),
                 ).fetchone()
             if not row:
                 self.json_response({"error": "文件不存在或无权删除"}, HTTPStatus.NOT_FOUND)
                 return
-            for number in range(1, group_count() + 1):
-                saved = state_get(f"group:{number}")
-                history = {k: saved.get(k) for k in ("versions", "thoughtHistory", "productHistory", "freeAi")}
+            group = row["group_no"]
+            revision = None
+            if group is not None:
+                saved = state_get(f"group:{group}")
+                history = {k: saved.get(k) for k in ("versions", "thoughtHistory", "productHistory", "evidenceHistory", "freeAi")}
                 if file_id in json.dumps(history):
                     self.json_response({"error": "该文件已关联历史版本，请保留原始证据。"}, HTTPStatus.CONFLICT)
                     return
             target = UPLOAD_DIR / row["stored_name"]
-            db.execute("DELETE FROM files WHERE id=? AND (project_id=current_project() OR uploaded_by='builtin-knowledge')", (file_id,))
+            db.execute("DELETE FROM files WHERE id=? AND project_id=current_project()", (file_id,))
+            if group is not None:
+                evidence = saved.get("evidence", [])
+                tools = saved.get("mathTools", {})
+                shots = tools.get("screenshots", [])
+                kept_evidence = [item for item in evidence if (item.get("file") or {}).get("id") != file_id]
+                kept_shots = [item for item in shots if item.get("id") != file_id]
+                if kept_evidence != evidence or kept_shots != shots:
+                    saved["evidence"] = kept_evidence
+                    saved.setdefault("mathTools", {})["screenshots"] = kept_shots
+                    state_put(f"group:{group}", saved, connection=db)
+                    revision = saved["_revision"]
+            elif row["uploaded_by"] == "teacher" and not db.execute(
+                "SELECT 1 FROM files WHERE project_id=current_project() AND uploaded_by='teacher' AND original_name=?",
+                (row["original_name"],),
+            ).fetchone():
+                class_state = state_get("class")
+                config = class_state.setdefault("teacherConfig", {})
+                for key in ("knowledge", "knowledgePending"):
+                    config[key] = [name for name in config.get(key, []) if name != row["original_name"]]
+                state_put("class", class_state, connection=db)
+            record_event(session["role"], group, "file_delete", 4 if group else None, row["original_name"], connection=db)
         if target.resolve().parent == UPLOAD_DIR.resolve():
             try:
                 target.unlink(missing_ok=True)
             except OSError as exc:
                 self.log_error('deleted file cleanup failed: %r', exc)
-        if session["role"] == "student":
-            group = state_get(f"group:{session['groupId']}")
-            evidence_before = group.get("evidence", [])
-            evidence_after = [
-                item for item in group.get("evidence", [])
-                if not (
-                    isinstance(item, dict)
-                    and isinstance(item.get("file"), dict)
-                    and item["file"].get("id") == file_id
-                )
-            ]
-            math_tools = group.get("mathTools", {}) if isinstance(group.get("mathTools"), dict) else {}
-            screenshots_before = math_tools.get("screenshots", [])
-            screenshots_after = [
-                item for item in math_tools.get("screenshots", [])
-                if not isinstance(item, dict) or item.get("id") != file_id
-            ]
-            if evidence_after != evidence_before or screenshots_after != screenshots_before:
-                group["evidence"] = evidence_after
-                math_tools["screenshots"] = screenshots_after
-                group["mathTools"] = math_tools
-                state_put(f"group:{session['groupId']}", group)
-        else:
-            class_state = state_get("class")
-            config = class_state.get("teacherConfig", {}) if isinstance(class_state.get("teacherConfig"), dict) else {}
-            config["knowledge"] = [name for name in config.get("knowledge", []) if name != row["original_name"]]
-            config["knowledgePending"] = [name for name in config.get("knowledgePending", []) if name != row["original_name"]]
-            class_state["teacherConfig"] = config
-            state_put("class", class_state)
-        record_event(session["role"], session.get("groupId"), "file_delete", 4 if session["role"] == "student" else None, row["original_name"])
-        self.json_response({"ok": True})
+        self.json_response({"ok": True, "revision": revision})
 
     @classroom.serialized
     def do_PUT(self) -> None:
@@ -3011,6 +3013,9 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if not isinstance(incoming, dict):
             self.json_response({"error": "state必须是对象"}, HTTPStatus.BAD_REQUEST)
+            return
+        if incoming.get("_projectId", PROJECT_CONTEXT.get()) != PROJECT_CONTEXT.get():
+            self.context_changed()
             return
         if session["role"] == "teacher" and "teacherConfig" in incoming:
             try:

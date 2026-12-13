@@ -150,3 +150,79 @@ class SupportTest(unittest.TestCase):
         with mock.patch.object(app, 'ark_knowledge_documents') as documents:
             self.assertEqual(app.ark_document_request({'_workReview':True}, 1, '评价作品', [], False), (None, []))
             documents.assert_not_called()
+
+    def test_review_uses_artifact_stage_and_updates_after_task_change(self):
+        self.save_model()
+        config = app.state_get('class')
+        config['teacherConfig']['stageTasks'] = {'3': {'goal': '检查等量关系'}, '5': {'goal': '总结反思'}}
+        app.state_put('class', config)
+        target = self.state()['workFeedback']['targets'][-1]
+        with mock.patch.object(app, 'ark_free_chat', return_value=('请检查单位', 1, 'ok', 'mock')) as upstream:
+            self.assertEqual(self.review(target)[0], 200)
+            context = app.free_ai_context(upstream.call_args.args[0], 1)
+            self.assertIn('检查等量关系', context)
+            self.assertNotIn('总结反思', context)
+        config['teacherConfig']['stageTasks']['3']['goal'] = '检查定义域'
+        app.state_put('class', config)
+        self.assertFalse(self.state()['workFeedback']['targets'][-1]['reviewed'])
+
+    def test_product_review_tracks_chosen_evidence_and_outcome(self):
+        state = self.state()
+        state['evidence'] = [{'text': '测量长度82厘米'}, {'text': '无关测量'}]
+        state = self.req(self.student, '/api/state', {'state': state}, 'PUT')[1]['state']
+        state['product'] = {'claim': '符合要求', 'evidenceRefs': [state['evidence'][0]['id']]}
+        state = self.req(self.student, '/api/state', {'state': state}, 'PUT')[1]['state']
+        target = state['workFeedback']['targets'][-1]
+        with mock.patch.object(app, 'ark_free_chat', return_value=('检查测量方法', 1, 'ok', 'mock')) as upstream:
+            self.assertEqual(self.review(target)[0], 200)
+            prompt = upstream.call_args.args[2]
+            self.assertIn('测量长度82厘米', prompt)
+            self.assertNotIn('无关测量', prompt)
+        state['evidence'][0]['text'] = '复测长度81厘米'
+        state = self.req(self.student, '/api/state', {'state': state}, 'PUT')[1]['state']
+        updated = state['workFeedback']['targets'][-1]
+        self.assertFalse(updated['reviewed'])
+        state['workspace']['problem'] = '能否放下？'
+        state = self.req(self.student, '/api/state', {'state': state}, 'PUT')[1]['state']
+        self.assertNotEqual(updated['fingerprint'], state['workFeedback']['targets'][-1]['fingerprint'])
+
+    def test_teacher_removal_cleans_group_screenshot_and_preserves_knowledge(self):
+        file_id = self.upload_image()
+        state = self.state()
+        state['mathTools'] = {'screenshots': [{'id': file_id}], 'note': '保留'}
+        self.assertEqual(self.req(self.student, '/api/state', {'state': state}, 'PUT')[0], 200)
+        config = app.state_get('class')
+        with app.database() as db:
+            name = db.execute('SELECT original_name FROM files WHERE id=?', (file_id,)).fetchone()[0]
+        config['teacherConfig']['knowledge'] = [name]
+        app.state_put('class', config)
+        self.assertEqual(self.req(self.teacher, '/api/files/' + file_id, method='DELETE')[0], 200)
+        self.assertEqual(self.state()['mathTools'], {'screenshots': [], 'note': '保留'})
+        self.assertEqual(app.state_get('class')['teacherConfig']['knowledge'], [name])
+
+    def test_missing_screenshot_cannot_break_future_reviews(self):
+        state = self.state()
+        state['mathTools'] = {'screenshots': [{'id': 'missing'}]}
+        self.assertEqual(self.req(self.student, '/api/state', {'state': state}, 'PUT')[0], 400)
+        self.assertFalse(self.state().get('mathTools', {}).get('screenshots'))
+
+    def test_project_switch_rejects_old_tab_even_at_same_revision(self):
+        for name in ('甲项目', '乙项目'):
+            _, project = self.req(self.teacher, '/api/projects', {'action': 'create', 'name': name})
+            app.PROJECT_CONTEXT.set(project['projectId'])
+            app.state_put('class', {'project': name, 'published': True, 'currentStage': 5})
+            app.PROJECT_CONTEXT.set('')
+            self.assertEqual(self.req(self.student, '/api/projects', {'action': 'select', 'projectId': project['projectId']})[0], 200)
+            if name == '甲项目':
+                stale = self.state()
+        current = self.state()
+        self.assertEqual(stale['_revision'], current['_revision'])
+        stale.setdefault('workspace', {})['problem'] = '甲项目的内容'
+        status, result = self.req(self.student, '/api/state', {'state': stale}, 'PUT')
+        self.assertEqual(status, 409)
+        self.assertEqual(result['code'], 'context_changed')
+        self.assertEqual(self.state().get('workspace'), current.get('workspace'))
+
+    def test_legacy_records_without_ids_still_load_with_a_product(self):
+        state = {'currentStage': 5, 'product': {'claim': '初步结论'}, 'evidence': [{'text': '旧记录'}]}
+        self.assertEqual(support.targets(state)[0]['content']['引用证据'], [])

@@ -164,11 +164,19 @@ def immutable_records(app, old, new, actor, activity_stage=None):
     refs = list(new.get('workspace', {}).get('modelFiles', []))
     refs += [photo.get('id') for photo in new.get('product', {}).get('photos', []) if isinstance(photo, dict)]
     refs += [r.get('file', {}).get('id') for r in new.get('evidence', []) if isinstance(r, dict) and isinstance(r.get('file'), dict)]
-    for file_id in filter(None, refs):
+    shots = new.get('mathTools', {}).get('screenshots', [])
+    if shots != old.get('mathTools', {}).get('screenshots', []):
+        refs += [shot['id'] for shot in shots]
+    if new.get('thoughtMeta') != old.get('thoughtMeta'):
+        refs += [item.get('fileId') for item in new.get('thoughtMeta', {}).values()]
+    ids = set(filter(None, refs))
+    if ids:
         with app.database() as db:
-            row = db.execute('SELECT id FROM files WHERE id=? AND group_no=? AND project_id=?', (file_id, group, app.data_project_id())).fetchone()
-        if not row:
-            raise ValueError('附件不存在或不属于本组。')
+            placeholders = ','.join('?' for _ in ids)
+            found = db.execute(f'SELECT COUNT(*) FROM files WHERE group_no=? AND project_id=current_project() AND id IN ({placeholders})',
+                               (group, *ids)).fetchone()[0]
+            if found != len(ids):
+                raise ValueError('附件不存在或不属于本组。')
     for name in ('thoughtHistory', 'roleAssignments', 'comparisonHistory', 'productHistory', 'evidenceHistory', 'fieldHistory'):
         new[name] = copy.deepcopy(old.get(name, []))
     events = copy.deepcopy(old.get('events', []))
@@ -521,10 +529,6 @@ def route(app, handler, method, path):
                     raise ValueError('请选择成员。')
                 text = str(body.get('content', '')).strip()[:4000]
                 file_id = str(body.get('fileId', ''))
-                if file_id:
-                    with app.database() as db:
-                        if not db.execute('SELECT id FROM files WHERE id=? AND group_no=? AND project_id=?', (file_id, group, session.get('projectId') or '')).fetchone():
-                            raise ValueError('照片不存在或不属于本组。')
                 mode = body.get('mode', 'self')
                 if mode not in ('self', 'proxy', 'photo'):
                     raise ValueError('记录方式无效。')

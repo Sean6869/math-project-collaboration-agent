@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict'),path=require('node:path');
 const {spawn}=require('node:child_process'),{once}=require('node:events'),{chromium}=require('playwright');
 (async()=>{
- const child=spawn(process.env.MPT_TEST_PYTHON||'python',['-u','tests/state_ui_server.py'],{cwd:path.resolve(__dirname,'..'),windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...process.env,MPT_ENV:'development',MPT_TEST_WORK_FEEDBACK:'1'}});
+ const child=spawn(process.env.MPT_TEST_PYTHON||'python',['-u','tests/state_ui_server.py'],{cwd:path.resolve(__dirname,'..'),windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...process.env,MPT_ENV:'development',MPT_TEST_WORK_FEEDBACK:'1',DESMOS_API_KEY:'test'}});
  let browser;
  try{
   const base=await new Promise((resolve,reject)=>{let output='',errors='';child.stderr.on('data',chunk=>errors+=chunk);child.stdout.on('data',chunk=>{output+=chunk;const match=output.match(/http:\/\/127\.0\.0\.1:\d+/);if(match)resolve(match[0])});child.once('exit',()=>reject(Error(errors)))});
@@ -27,6 +27,10 @@ const {spawn}=require('node:child_process'),{once}=require('node:events'),{chrom
   assert.match(await page.locator('#scaleResult').textContent(),/还不一致.*1 厘米²/);
   await page.locator('#scaleKind').selectOption('1');await page.locator('#scaleA').fill('2');await page.locator('#scaleB').fill('1');await page.locator('#scaleActual').fill('3.5');await page.locator('#scaleAttempt').fill('7');
   await page.getByRole('button',{name:'检查换算',exact:true}).click();assert.match(await page.locator('#scaleResult').textContent(),/换算一致：7/);
+  await page.locator('#scaleKind').selectOption('2');await page.locator('#scaleA').fill('1');await page.locator('#scaleB').fill('100000');
+  await page.locator('#scaleActual').fill('1');await page.locator('#scaleAttempt').fill('0');
+  await page.getByRole('button',{name:'检查换算',exact:true}).click();
+  assert.match(await page.locator('#scaleResult').textContent(),/还不一致.*1e-10/);
   await page.locator('#scaleB').fill('0');await page.getByRole('button',{name:'检查换算',exact:true}).click();assert.match(await page.locator('#scaleResult').textContent(),/必须大于0/);
   await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
   await page.locator('[data-close]').click();
@@ -58,7 +62,50 @@ const {spawn}=require('node:child_process'),{once}=require('node:events'),{chrom
   state=(await (await context.request.get(base+'/api/state')).json()).state;
   assert.equal(state.workspace.model,'x+y=18');assert.deepEqual(state.workFeedback.items.map(item=>item.version),[1,2,4]);
   await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  const readState=async()=>(await (await context.request.get(base+'/api/state')).json()).state;
+  state.workspace.relation='同组更新';state.workspace.model='同组更新';
+  assert((await context.request.put(base+'/api/state',{data:{state}})).ok());
+  await page.waitForFunction(()=>document.querySelector('#modelRelation')?.value==='同组更新',null,{timeout:12000});
+  await page.goto(base+'/student/stage5-product.html');
+  await page.locator('[data-p="claim"]').fill('需要复测');
+  await page.locator('#productModelRef').selectOption('V2');
+  const waitSave=async id=>{
+   const response=page.waitForResponse(r=>r.url().endsWith('/api/state')&&r.request().method()==='PUT');
+   await page.locator('#'+id).click();return (await response).status()
+  };
+  assert.equal(await waitSave('saveProductRefs'),200);
+  assert.equal((await readState()).product.claim,'需要复测');
+  await page.locator('#productModelRef').selectOption('V3');
+  assert.equal(await waitSave('saveProduct'),200);
+  assert.equal((await readState()).product.modelVersion,'V3');
+  await page.route('https://www.desmos.com/api/**',route=>route.fulfill({contentType:'application/javascript',body:`window.Desmos={GraphingCalculator:el=>{el.append(document.createElement('canvas'));return {destroy(){},getState:()=>({}),screenshot:()=>'data:image/png;base64,${image.toString('base64')}'}}}`}));
+  await page.goto(base+'/student/stage3-graph.html');
+  await page.locator('#desmosCalculator[data-desmos-ready="true"]').waitFor();
+  await page.locator('#representationMeaning').fill('长度增加');await page.locator('#representationCheckText').fill('核对比例');
+  await page.locator('#mathNote').fill('已复测');
+  await page.route('**/api/state',route=>route.request().method()==='PUT'?route.fulfill({status:503,contentType:'application/json',body:'{"error":"保存失败"}'}):route.continue());
+  assert.equal(await waitSave('saveMathTool'),503);await page.locator('#retryStateSave').waitFor();
+  await page.unroute('**/api/state');
+  assert.equal(await waitSave('retryStateSave'),200);
+  await page.locator('#mathShotList .math-shot').waitFor();
+  const tools=(await readState()).mathTools;
+  assert.equal(tools.screenshots.length,1);assert.equal(tools.representation.check,'核对比例');
+  assert((await context.request.get(base+'/api/files/'+tools.screenshots[0].id)).ok());
+  await page.locator('#mathNote').fill('还在修改的说明');
+  page.once('dialog',d=>d.accept());
+  await page.locator('[data-delete-shot]').click();
+  await page.locator('.math-shot-empty').waitFor();
+  assert.equal(await page.locator('#mathNote').inputValue(),'还在修改的说明');
+  assert.deepEqual((await readState()).mathTools.screenshots,[]);
+  assert.equal(await waitSave('saveRepresentation'),200);
+  assert.equal((await readState()).mathTools.note,'还在修改的说明');
+  const other=await (await teacher.request.post(base+'/api/projects',{data:{action:'create',name:'另一项目',school:'测试学校',grade:'八年级',className:'4',groupCount:1}})).json();
+  assert((await teacher.request.post(base+'/api/lesson-plan/publish',{data:{plan:{title:'另一项目',lessons:[{title:'另一项目'}]},selectedLesson:1,revision:0,className:'4',reviewed:true}})).ok());
+  assert((await context.request.post(base+'/api/projects',{data:{action:'select',projectId:other.projectId}})).ok());
+  const staleUpload=page.waitForResponse(r=>r.url().endsWith('/api/files')&&r.request().method()==='POST');
+  await page.locator('#saveMathTool').click();
+  assert.equal((await (await staleUpload).json()).code,'context_changed');
   assert.deepEqual(errors,[]);
-  console.log('PASS: scale units, area and enlargement; upload/save survives review failure; V1/V2 feedback persists without overwriting work');
+  console.log('PASS: scale units, area and enlargement; upload/save survives review failure; version feedback, group sync, product references and screenshot retry/delete');
  }finally{if(browser)await browser.close();const exited=once(child,'exit');child.stdin.end();await exited}
 })().catch(error=>{console.error(error);process.exitCode=1});

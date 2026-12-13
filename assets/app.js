@@ -62,7 +62,8 @@ function normalizeState(value){return mergeStateDefaults(defaultState(),value||{
 // 保留原始记录，保存时不把页面补齐的默认值写入未开放阶段。
 function acceptState(value){_stateEpoch++;_serverState=deepClone(value);_state=normalizeState(value);return _state}
 function createRequestId(){if(globalThis.crypto?.randomUUID)return globalThis.crypto.randomUUID();const bytes=new Uint8Array(16);if(!globalThis.crypto?.getRandomValues)throw new Error('当前浏览器不支持安全随机数，请更换浏览器后重试');globalThis.crypto.getRandomValues(bytes);bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`}
-async function api(path,options={}){if(path==='/api/stages/submit'&&options.body){const payload=JSON.parse(options.body);payload.operator=currentOperator();options.body=JSON.stringify(payload)}if(_preview&&(options.method||'GET')!=='GET')throw new Error('预览中可以试填，保存请返回模板设置。');if(path==='/api/hints'&&options.body){const payload=JSON.parse(options.body);payload.requestId??=createRequestId();options.body=JSON.stringify(payload)}const init={credentials:'same-origin',headers:{'Content-Type':'application/json',...(options.headers||{})},...options};const res=await fetch(path,init);const type=res.headers.get('content-type')||'';const data=type.includes('application/json')?await res.json():null;if(!res.ok){const error=new Error((data&&data.error)||`请求失败（${res.status}）`);error.code=data?.code;error.state=data?.state;error.status=res.status;throw error;}return data}
+const scopeHeader=()=>_session.projectId&&!_preview?{'X-Maple-Scope':`${_session.projectId}:${_session.groupId||''}`}:{};
+async function api(path,options={}){if(path==='/api/stages/submit'&&options.body){const payload=JSON.parse(options.body);payload.operator=currentOperator();options.body=JSON.stringify(payload)}if(_preview&&(options.method||'GET')!=='GET')throw new Error('预览中可以试填，保存请返回模板设置。');if(path==='/api/hints'&&options.body){const payload=JSON.parse(options.body);payload.requestId??=createRequestId();options.body=JSON.stringify(payload)}const init={credentials:'same-origin',...options,headers:{'Content-Type':'application/json',...options.headers,...scopeHeader()}};const res=await fetch(path,init);const type=res.headers.get('content-type')||'';const data=type.includes('application/json')?await res.json():null;if(!res.ok){const error=new Error((data&&data.error)||`请求失败（${res.status}）`);error.code=data?.code;error.state=data?.state;error.status=res.status;throw error;}return data}
 const canvasBlob=(canvas,type,quality)=>new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('照片压缩失败')),type,quality));
 async function compressEvidenceImage(file,maxEdge=1800,quality=.78,bypassSize=800*1024){
  if(!String(file.type).startsWith('image/'))return file;
@@ -121,14 +122,25 @@ function restorePendingFields(fields,base){
   control.dispatchEvent(new Event('input',{bubbles:true}));
  }
 }
-function save(s){if(_preview){toast('预览中可以试填，保存请返回模板设置。');return Promise.resolve(false)}const base=normalizeState({...(_serverState||load()),...editBase}),snapshot=mergeLocalChanges(deepClone(_serverState||load()),s,base);snapshot._operator=currentOperator(s);snapshot._pageStage=currentTaskStage();const oldWork=base.workspace||{},newWork=s.workspace||{};if(_session.role==='student'&&load().teacherConfig?.fieldRules?.modelReason?.required===true&&load().versions?.length&&['model','variables','relation','constraints','modelFiles'].some(k=>JSON.stringify(newWork[k])!==JSON.stringify(oldWork[k]))&&(!newWork.revisionReason||newWork.revisionReason===oldWork.revisionReason)){const reason=prompt('这次修改方案的原因');if(!reason?.trim())return Promise.resolve(false);snapshot.workspace.revisionReason=reason.trim()}if(editBase){snapshot._revision=editBase._revision;snapshot._classRevision=editBase._classRevision}const epoch=++_stateEpoch;_stateMutationCount++;saveStatus('正在保存……');_saveQueue=_saveQueue.then(()=>api('/api/state',{method:'PUT',body:JSON.stringify({state:snapshot})})).then(data=>{if(epoch===_stateEpoch)acceptState(data?.state||snapshot);clearDraft();saveFailures=0;saveStatus('已保存到服务器');queueMicrotask(()=>classroomUi?.reviewSaved(base,data?.state||snapshot));return true}).catch(error=>{saveStatus(error.code==='revision_conflict'?'内容已有更新，请比较两个版本':navigator.onLine?'保存失败，请重试':'连接中断，保留了未提交修改');if(error.code==='revision_conflict')showConflict(error,snapshot);else{saveFailures++;toast(error.status?error.message:saveFailures>=3?'可以先保留修改，再请老师看看。':'这次没有保存成功。你写的内容还在，请检查网络后重试。');document.querySelector('#saveStateIndicator')?.insertAdjacentHTML('beforeend','<div class="toolbar"><button class="btn sm" id="retryStateSave">再次同步</button><a class="btn sm" href="help.html">请老师帮助</a></div>');const retry=document.querySelector('#retryStateSave');if(retry)retry.onclick=()=>save(snapshot)}return false}).finally(()=>{_stateMutationCount=Math.max(0,_stateMutationCount-1)});return _saveQueue}
+function save(s,onSaved){if(_preview){toast('预览中可以试填，保存请返回模板设置。');return Promise.resolve(false)}const base=normalizeState({...(_serverState||load()),...editBase}),snapshot=mergeLocalChanges(deepClone(_serverState||load()),s,base);snapshot._operator=currentOperator(s);snapshot._pageStage=currentTaskStage();const oldWork=base.workspace||{},newWork=s.workspace||{};if(_session.role==='student'&&load().teacherConfig?.fieldRules?.modelReason?.required===true&&load().versions?.length&&['model','variables','relation','constraints','modelFiles'].some(k=>JSON.stringify(newWork[k])!==JSON.stringify(oldWork[k]))&&(!newWork.revisionReason||newWork.revisionReason===oldWork.revisionReason)){const reason=prompt('这次修改方案的原因');if(!reason?.trim())return Promise.resolve(false);snapshot.workspace.revisionReason=reason.trim()}if(editBase){snapshot._revision=editBase._revision;snapshot._classRevision=editBase._classRevision}const epoch=++_stateEpoch;_stateMutationCount++;saveStatus('正在保存……');_saveQueue=_saveQueue.then(()=>api('/api/state',{method:'PUT',body:JSON.stringify({state:snapshot})})).then(data=>{if(epoch===_stateEpoch)acceptState(data?.state||snapshot);clearDraft();saveFailures=0;saveStatus('已保存到服务器');queueMicrotask(()=>{classroomUi?.reviewSaved(base,data?.state||snapshot);onSaved?.()});return true}).catch(error=>{saveStatus(error.code==='revision_conflict'?'内容已有更新，请比较两个版本':navigator.onLine?'保存失败，请重试':'连接中断，保留了未提交修改');if(error.code==='revision_conflict')showConflict(error,snapshot);else{saveFailures++;toast(error.status?error.message:saveFailures>=3?'可以先保留修改，再请老师看看。':'这次没有保存成功。你写的内容还在，请检查网络后重试。');document.querySelector('#saveStateIndicator')?.insertAdjacentHTML('beforeend','<div class="toolbar"><button class="btn sm" id="retryStateSave">再次同步</button><a class="btn sm" href="help.html">请老师帮助</a></div>');const retry=document.querySelector('#retryStateSave');if(retry)retry.onclick=()=>save(snapshot,onSaved)}return false}).finally(()=>{_stateMutationCount=Math.max(0,_stateMutationCount-1)});return _saveQueue}
 
 async function mutateState(path,options={}){const epoch=++_stateEpoch;_stateMutationCount++;try{const data=await api(path,options);if(epoch===_stateEpoch&&data?.state)acceptState(data.state);return data}finally{_stateMutationCount=Math.max(0,_stateMutationCount-1)}}
 // Keep the last confirmed state on failure; callers retain their form drafts.
 let actionQueue=Promise.resolve();
 async function saveAction(button,action){if(button.disabled)return;button.disabled=true;button.dataset.saving='true';const pending=actionQueue.then(()=>button.isConnected?action():undefined);actionQueue=pending.catch(()=>{});try{await pending}finally{delete button.dataset.saving;if(button.isConnected)button.disabled=false}}
 
-async function refreshState(){if(_stateMutationCount)return _state;const epoch=_stateEpoch,group=_session.role==='teacher'?new URLSearchParams(location.search).get('g'):null;const data=await api('/api/state'+(group?`?group=${encodeURIComponent(group)}`:''));if(epoch===_stateEpoch)acceptState(data.state);return _state}
+async function refreshState(background=false){
+ if(_stateMutationCount)return _state;
+ const epoch=_stateEpoch,group=_session.role==='teacher'?new URLSearchParams(location.search).get('g'):null;
+ const data=await api('/api/state'+(group?`?group=${encodeURIComponent(group)}`:''));
+ if(epoch!==_stateEpoch)return _state;
+ if(background){
+  if(editBase||document.querySelector('.modal-mask,button[data-saving]')||[...document.querySelectorAll('input[type=file]')].some(el=>el.files.length))return _state;
+  // An active calculator cannot be reconstructed from another tablet's state.
+  if(document.body.dataset.page==='student-stage3-graph'&&data.state._revision!==_state._revision&&data.state.currentStage>=3)return _state;
+ }
+ return acceptState(data.state);
+}
 async function reset(){try{await api('/api/state/reset',{method:'POST',body:'{}'});location.reload()}catch(e){toast(e.message)}}
 async function logout(){try{for(const key of Object.keys(localStorage))if(key.startsWith('mpt:draft:'))localStorage.removeItem(key);for(const key of Object.keys(sessionStorage))if(key.startsWith('mpt:'))sessionStorage.removeItem(key);await api('/api/logout',{method:'POST',body:'{}'})}finally{location.href='/?current'}}
 const EVENT_STAGES={preparation_confirm:1,members_saved:1,members_locked:1,first_think_save:2,understanding_save:2,question_tree_save:2,model_save:3,math_tool_save:3,checklist_save:3,compare_save:3,ai_compare:3,evidence_add:4,evidence_verify:4,debate_save:4,product_save:5,rehearsal_save:5,rehearsal_issue_add:5,reflection_save:5};
@@ -279,7 +291,7 @@ function renderFreeAi(){
  const addLiveMessage=(role,content)=>{conversation.querySelector('.ai-chat-empty')?.remove();const node=document.createElement('div');node.className=`ai-message ${role} ai-live`;node.innerHTML=`<div class="ai-message-meta"><b>${role==='user'?'本组':name}</b><span>${esc(now())}</span></div><div class="ai-message-body">${role==='user'?esc(content).replace(/\n/g,'<br>'):renderAiText(content)}</div>`;conversation.appendChild(node);conversation.scrollTop=conversation.scrollHeight;return node.querySelector('.ai-message-body')};
  const photos=window.MPT_IMAGE_CHAT?.mount({api,modal,toast,upload:uploadEvidenceFiles,input});
  const streamChat=async(prompt,imageFileIds=[])=>{
-  const response=await fetch('/api/ai/chat/stream',{credentials:'same-origin',headers:{'Content-Type':'application/json'},method:'POST',body:JSON.stringify({prompt,imageFileIds,assistant,conversationId:active?.id||'',newConversation:!active})});
+  const response=await fetch('/api/ai/chat/stream',{credentials:'same-origin',headers:{'Content-Type':'application/json',...scopeHeader()},method:'POST',body:JSON.stringify({prompt,imageFileIds,assistant,conversationId:active?.id||'',newConversation:!active})});
   if(!response.ok){let data=null;try{data=await response.json()}catch(_){}throw new Error((data&&data.error)||`请求失败（${response.status}）`)}
   if(!response.body)throw new Error('浏览器不支持逐步显示回答');
   const reader=response.body.getReader(),decoder=new TextDecoder(),assistantBody=addLiveMessage('assistant','正在思考…');
@@ -340,7 +352,7 @@ function renderProduct(){
   ['证据与验证',p.evidenceValidation,'说明用了什么证据以及怎样核验'],['核心结论',p.claim,'写出证据支持的结论']
  ];
  setRoot(shell('student','s5',head('成果整理','在同一页完成“问题—模型—证据—结论”链，再补充成果对象和局限。','<a class="btn" href="stage5.html">返回阶段5</a>','阶段5 · 二级页面')+`${locked?'<div class="callout mb16"><b>阶段5已提交</b><br><span class="muted small">成果内容已经锁定，刷新页面也不会恢复提交前的临时草稿。</span></div>':''}<div class="product-layout"><section class="card"><h2>问题—模型—证据—结论链</h2><div class="field"><label>1. 项目问题</label><textarea data-w="problem" placeholder="我们要解决的项目问题是什么？" ${lockAttr}>${esc(w.problem||'')}</textarea></div><div class="field mt8"><label>2. 数学模型或关系</label><textarea data-w="model" placeholder="用算式、方程、函数、图形关系或统计方法表示" ${lockAttr}>${esc(w.model||'')}</textarea></div><div class="field mt8"><label>3. 证据与验证</label><textarea data-p="evidenceValidation" placeholder="用了哪些测量、计算或资料？怎样核验？结果是否支持模型？" ${lockAttr}>${esc(p.evidenceValidation||'')}</textarea><small><a href="stage4-evidence.html">查看证据包</a></small></div><div class="field mt8"><label>4. 核心结论</label><textarea data-p="claim" placeholder="根据模型和证据，我们得到什么结论？" ${lockAttr}>${esc(p.claim||'')}</textarea></div></section><section class="card"><h2>成果信息</h2><div class="field"><label>成果标题</label><input data-p="title" value="${esc(p.title||'')}" ${lockAttr}></div><div class="field mt8"><label>服务对象</label><input data-p="audience" value="${esc(p.audience||'')}" placeholder="例如：同学、教师或社区居民" ${lockAttr}></div><div class="field mt8"><label>局限与现实条件</label><textarea data-p="limitations" placeholder="结论适用于什么范围？还有哪些因素没有考虑？" ${lockAttr}>${esc(p.limitations||'')}</textarea></div><h3 class="mt16">完成情况</h3><div class="task-list">${chain.map(([label,value,hint])=>`<div class="task flex"><div><b>${label}</b><small>${value?'已填写':hint}</small></div>${badge(value?'已完成':'待填写',value?'ok':'warn')}</div>`).join('')}</div><div class="toolbar">${locked?'':`<button class="btn primary" id="saveProduct">保存成果草稿</button>`}<a class="btn" href="stage5-rehearsal.html">进入展示预演</a></div></section></div>`));
- const saveButton=document.querySelector('#saveProduct');if(saveButton)saveButton.onclick=async()=>{const x=deepClone(load());document.querySelectorAll('[data-w]').forEach(el=>x.workspace[el.dataset.w]=el.value.trim());document.querySelectorAll('[data-p]').forEach(el=>x.product[el.dataset.p]=el.value.trim());event(x,'product_save','成果链与成果信息');if(!await save(x))return;toast('成果草稿已保存');renderProduct()};
+ const saveButton=document.querySelector('#saveProduct');if(saveButton)saveButton.onclick=async()=>{const x=deepClone(load());classroomUi.readProductDraft(x);event(x,'product_save','成果链与成果信息');if(!await save(x))return;toast('成果草稿已保存');renderProduct()};
 }
 
 function renderRehearsal(){
@@ -667,13 +679,37 @@ async function captureDesmos(switcher){const calculator=switcher.calculator,cont
 async function uploadMathScreenshot(switcher,purpose){const blob=await captureDesmos(switcher),stamp=new Date().toISOString().replace(/[.:]/g,'-'),name=`${purpose==='math-stage'?'阶段3模型检验':'数学工具'}-${DESMOS_TOOLS[switcher.tool].label}-${stamp}.png`,result=await api('/api/files',{method:'POST',headers:{'Content-Type':'image/png','X-File-Name':encodeURIComponent(name),'X-File-Purpose':purpose},body:blob});return {id:result.file.id,name:result.file.name,mime:'image/png',size:result.file.size,tool:switcher.tool,createdAt:result.file.uploadedAt||iso()}}
 function screenshotCards(items=[]){return items.length?`<div class="math-shot-grid">${items.map(item=>`<article class="math-shot"><img src="/api/files/${encodeURIComponent(item.id)}" alt="${esc(item.name)}" loading="lazy"><div><b>${esc(DESMOS_TOOLS[item.tool]?.label||item.name)}</b><small>${esc(new Date(item.createdAt||Date.now()).toLocaleString('zh-CN'))}</small></div><div class="math-shot-actions"><button class="btn sm" type="button" data-preview-shot="${item.id}" data-shot-name="${esc(item.name)}">预览</button><a class="btn sm" href="/api/files/${encodeURIComponent(item.id)}?download=1">下载</a><button class="btn sm danger" type="button" data-delete-shot="${item.id}">删除</button></div></article>`).join('')}</div>`:'<div class="empty math-shot-empty">尚未保存截图</div>'}
 function previewMathScreenshot(id,name){modal('预览截图',`<img class="math-shot-preview" src="/api/files/${encodeURIComponent(id)}" alt="${esc(name)}"><div class="toolbar"><a class="btn" href="/api/files/${encodeURIComponent(id)}?download=1">下载原图</a></div>`)}
-function wireScreenshotActions({items,onDelete}){document.querySelectorAll('[data-preview-shot]').forEach(button=>button.onclick=()=>previewMathScreenshot(button.dataset.previewShot,button.dataset.shotName));document.querySelectorAll('[data-delete-shot]').forEach(button=>button.onclick=async()=>{if(!confirm('删除这张截图吗？'))return;try{await api('/api/files/'+encodeURIComponent(button.dataset.deleteShot),{method:'DELETE'});const index=items.findIndex(item=>item.id===button.dataset.deleteShot);if(index>=0)items.splice(index,1);await onDelete?.();toast('截图已删除')}catch(error){toast(error.message)}})}
+function wireScreenshotActions({items,onDelete}){document.querySelectorAll('[data-preview-shot]').forEach(button=>button.onclick=()=>previewMathScreenshot(button.dataset.previewShot,button.dataset.shotName));document.querySelectorAll('[data-delete-shot]').forEach(button=>button.onclick=async()=>{if(!confirm('删除这张截图吗？'))return;try{const result=await api('/api/files/'+encodeURIComponent(button.dataset.deleteShot),{method:'DELETE'});const index=items.findIndex(item=>item.id===button.dataset.deleteShot);if(index>=0)items.splice(index,1);await onDelete?.(result);toast('截图已删除')}catch(error){toast(error.message)}})}
 async function renderMathWorkspace(){
  const s=load(),saved=s.mathTools||{};
- const shots=[...(saved.screenshots||[])],active=DESMOS_TOOLS[saved.activeTool]?saved.activeTool:'graph';
- setRoot(shell('student','s3',head('模型表征与检验','切换五种中文版 Desmos 工具完成建模检验；保存时会同时记录当前画面。','<a class="btn" href="stage3.html">返回阶段3</a>','阶段3 · 三级页面')+`<section class="card desmos-project">${desmosSwitcherMarkup(active)}<div class="field mt12"><label>检验说明</label><textarea id="mathNote" placeholder="说明图形、数据或交点怎样检验项目模型，以及适用范围和局限。">${esc(saved.note||'')}</textarea></div><div class="toolbar"><button class="btn primary" id="saveMathTool" type="button">保存内容与截图</button><a class="btn" href="stage3-compare.html">进入方案比较</a></div><section class="math-shots"><h2>已保存截图</h2><div id="mathShotList">${screenshotCards(shots)}</div></section></section>`));
- const switcher=await createDesmosSwitcher(saved);const rerenderShots=()=>{document.querySelector('#mathShotList').innerHTML=screenshotCards(shots);wireScreenshotActions({items:shots,onDelete:async()=>{await refreshState();renderMathWorkspace()}})};rerenderShots();
- document.querySelector('#saveMathTool').onclick=async eventTarget=>{const button=eventTarget.currentTarget,note=document.querySelector('#mathNote').value.trim();if(!note){toast('请先填写检验说明');return}button.disabled=true;button.textContent='正在保存并截图…';let uploaded=null;try{uploaded=await uploadMathScreenshot(switcher,'math-stage');shots.push(uploaded);const x=deepClone(load());x.mathTools={activeTool:switcher.tool,states:switcher.states(),note,screenshots:shots};x.workspace.model=x.workspace.model||'已使用 Desmos 完成模型表征与检验';event(x,'math_tool_save',`${DESMOS_TOOLS[switcher.tool].label}模型表征与检验`);if(!await save(x))throw new Error('模型检验保存失败');toast('模型表征、检验说明和截图已保存');rerenderShots()}catch(error){if(uploaded)await api('/api/files/'+encodeURIComponent(uploaded.id),{method:'DELETE'}).catch(()=>{});toast(error.message)}finally{button.disabled=false;button.textContent='保存内容与截图'}};
+ const active=DESMOS_TOOLS[saved.activeTool]?saved.activeTool:'graph';
+ setRoot(shell('student','s3',head('模型表征与检验','切换五种中文版 Desmos 工具完成建模检验；保存时会同时记录当前画面。','<a class="btn" href="stage3.html">返回阶段3</a>','阶段3 · 三级页面')+`<section class="card desmos-project">${desmosSwitcherMarkup(active)}<div class="field mt12"><label>检验说明</label><textarea id="mathNote" placeholder="说明图形、数据或交点怎样检验项目模型，以及适用范围和局限。">${esc(saved.note||'')}</textarea></div><div class="toolbar"><button class="btn primary" id="saveMathTool" type="button">保存内容与截图</button><a class="btn" href="stage3-compare.html">进入方案比较</a></div><section class="math-shots"><h2>已保存截图</h2><div id="mathShotList">${screenshotCards(saved.screenshots)}</div></section></section>`));
+ const switcher=await createDesmosSwitcher(saved);
+ const rerenderShots=()=>{
+  const shots=load().mathTools.screenshots;
+  document.querySelector('#mathShotList').innerHTML=screenshotCards(shots);
+  wireScreenshotActions({items:shots,onDelete:async({revision})=>{
+   // Only advance the draft for our own deletion, never past another member's edit.
+   if(editBase&&revision===editBase._revision+1)editBase._revision=revision;
+   await refreshState();rerenderShots();classroomUi.drawFeedback();
+  }});
+ };
+ rerenderShots();
+ document.querySelector('#saveMathTool').onclick=async eventTarget=>{
+  const button=eventTarget.currentTarget;
+  if(!document.querySelector('#mathNote').value.trim()){toast('请先填写检验说明');return}
+  button.disabled=true;button.textContent='正在保存并截图…';
+  try{
+   const uploaded=await uploadMathScreenshot(switcher,'math-stage'),x=deepClone(load());
+   classroomUi.readMathDraft(x);
+   x.mathTools.activeTool=switcher.tool;
+   x.mathTools.states=switcher.states();
+   x.mathTools.screenshots.push(uploaded);
+   x.workspace.model=x.workspace.model||'已使用 Desmos 完成模型表征与检验';
+   event(x,'math_tool_save',`${DESMOS_TOOLS[switcher.tool].label}模型表征与检验`);
+   await save(x,()=>{toast('模型表征、检验说明和截图已保存');rerenderShots()});
+  }catch(error){toast(error.message)}finally{button.disabled=false;button.textContent='保存内容与截图'}
+ };
 }
 async function renderMathLab(){
  setRoot(shell('student','math-tools',head('数学工具区','选择适合的数学工具。','<a class="btn" href="dashboard.html">返回课堂首页</a>','独立数学工具')+`<section class="card desmos-standalone">${desmosSwitcherMarkup('graph')}<div class="math-lab-actions"><button class="btn primary" id="captureMathLab" type="button">保存当前截图</button></div><section class="math-shots"><h2>工具截图</h2><div id="mathShotList"><div class="empty">正在读取截图…</div></div></section></section>`));
@@ -705,7 +741,14 @@ setInterval(async()=>{
  if(!topLevel&&!stagePage)return;if(editBase)return;
  if(document.querySelector('button:disabled[data-saving]'))return;
  stateRefreshRunning=true;
- try{await _saveQueue;const before=JSON.stringify(load());await refreshState();const current=load();if(stagePage&&pageTaskStage(page)>current.currentStage){location.replace('dashboard.html');return}if(topLevel&&JSON.stringify(current)!==before)pages[page]()}catch(_){}finally{stateRefreshRunning=false}
+ try{
+  await _saveQueue;
+  const before=load(),current=await refreshState(true);
+  if(before===current)return;
+  if(stagePage&&pageTaskStage(page)>current.currentStage){location.replace('dashboard.html');return}
+  if(topLevel?JSON.stringify(current)!==JSON.stringify(before):current._revision!==before._revision)pages[page]();
+  else if(stagePage&&(before.aiOpen!==current.aiOpen||before.freeAiEnabled!==current.freeAiEnabled||before.stagePaused!==current.stagePaused||JSON.stringify(before.workFeedback)!==JSON.stringify(current.workFeedback)))classroomUi.drawFeedback();
+ }catch(_){}finally{stateRefreshRunning=false}
 },5000);
 // Refresh locked role views without replacing editable member drafts.
 setInterval(async()=>{
