@@ -281,6 +281,20 @@ class LessonPlanTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT status FROM lesson_jobs').fetchone()[0], 'failed')
         self.assertIsNone(plans.current(app))
 
+    def test_legacy_jobs_only_follow_unambiguous_published_references(self):
+        with app.database() as db:
+            db.execute('DROP TABLE lesson_jobs')
+            db.execute('CREATE TABLE lesson_jobs(id TEXT PRIMARY KEY,owner INTEGER,status TEXT,detail TEXT)')
+            db.executemany("INSERT INTO lesson_jobs VALUES(?,1,'ready','')", [('owned',), ('shared',), ('unknown',)])
+            for project, job in [('one', 'owned'), ('two', 'shared'), ('three', 'shared')]:
+                db.execute('INSERT INTO states VALUES(?,?,?)', (app.state_scope('project-plan', project),
+                           json.dumps({'sourceJobId': job}), app.utc_now()))
+        plans.initialize(app)
+        plans.initialize(app)
+        with app.database() as db:
+            self.assertEqual(dict(db.execute('SELECT id,project_scope FROM lesson_jobs')),
+                             {'owned': 'project:one:project-plan', 'shared': None, 'unknown': None})
+
     def test_all_project_metadata_roundtrips_and_empty_fields_stay_empty(self):
         value = modern_plan()
         for lesson in value['lessons']:

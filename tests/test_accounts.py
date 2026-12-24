@@ -193,7 +193,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(self.req(teacher, '/api/projects', {'action': 'create', 'name': '其他教师项目'})[0], 201)
         with app.database() as db:
             db.execute('INSERT INTO course_material VALUES(?,?,?)', ('shared-document', '教案.txt', b'private lesson content'))
-            db.execute('INSERT INTO course_resources VALUES(?,?,?,?,?,?)', ('own-resource', tid, '清单.txt', 'text/plain', b'own resource', app.utc_now()))
+            db.execute('INSERT INTO course_resources(id,owner,name,mime,source,created_at) VALUES(?,?,?,?,?,?)', ('own-resource', tid, '清单.txt', 'text/plain', b'own resource', app.utc_now()))
         url = self.base + '/api/lesson-plan/material?id=shared-document'
         with self.assertRaises(urllib.error.HTTPError) as caught:
             teacher.open(url)
@@ -207,11 +207,49 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(self.req(self.admin, '/api/state?group=invalid')[0], 400)
         self.assertEqual(self.req(self.client(), '/api/login', {'role': [], 'username': 'test', 'password': 'test'})[0], 400)
 
+    def test_lesson_uploads_and_private_jobs_are_project_scoped(self):
+        first = self.req(self.admin, '/api/projects', {'action': 'create', 'name': '甲项目'})[1]['projectId']
+        with app.database() as db:
+            db.execute("INSERT INTO lesson_jobs(id,owner,name,source,status,detail,created_at,project_scope) "
+                       "VALUES('job-a',1,'教案.docx',?,'ready','',?,?)",
+                       (b'original', app.utc_now(), app.state_scope('project-plan', first)))
+            db.execute("INSERT INTO lesson_jobs(id,owner,name,source,status,detail,created_at) "
+                       "VALUES('legacy',1,'旧教案.docx',?,'ready','',?)", (b'legacy', app.utc_now()))
+        path = '/api/lesson-plan'
+        upload = {'name': '清单.txt', 'content': 'QQ=='}
+        old = self.req(self.admin, path + '/resources', upload)[1]['id']
+        self.assertEqual(self.req(self.admin, '/api/projects', {'action': 'create', 'name': '乙项目'})[0], 201)
+        snapshot = self.req(self.admin, path)[1]
+        self.assertIsNone(snapshot['job'])
+        self.assertEqual(snapshot['resources'], [])
+        self.assertEqual([r['id'] for r in snapshot['historyResources']], [old])
+        self.assertEqual([r['id'] for r in snapshot['legacySources']], ['legacy'])
+        with self.admin.open(self.base + path + '/source?id=legacy&download=1') as response:
+            self.assertEqual(response.read(), b'legacy')
+        self.assertEqual(self.req(self.admin, path + '/source?id=job-a')[0], 404)
+        with mock.patch.dict(os.environ, {'ARK_API_KEY': 'mocked'}):
+            self.assertEqual(self.req(self.admin, path + '/analyze', {'retryId': 'job-a', 'lessonCount': 1})[0], 400)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.admin.open(urllib.request.Request(self.base + path + '/source/job-a', method='DELETE'))
+        self.assertEqual(caught.exception.code, 404)
+        new = self.req(self.admin, path + '/resources', dict(upload, content='Qg=='))[1]['id']
+        body = {'plan': {'title': '乙项目', 'lessons': [{'title': '乙项目'}]}, 'selectedLesson': 1,
+                'revision': 0, 'reviewed': True, 'resourceIds': [new, old]}
+        self.assertEqual(self.req(self.admin, path + '/publish', dict(body, sourceJobId='job-a', shareSource=True))[0], 400)
+        self.assertEqual(self.req(self.admin, path + '/publish', body)[0], 200)
+        self.assertEqual([r['id'] for r in self.req(self.admin, path)[1]['resources']], [new, old])
+        self.assertEqual(self.req(self.admin, '/api/projects', {'projectId': first})[0], 200)
+        snapshot = self.req(self.admin, path)[1]
+        self.assertEqual(snapshot['job']['id'], 'job-a')
+        self.assertEqual([r['id'] for r in snapshot['resources']], [old])
+        with self.admin.open(self.base + path + '/material?id=' + old) as response:
+            self.assertEqual(response.read(), b'A')
+
     def test_resource_used_by_another_project_cannot_be_deleted(self):
         from test_lesson_plans import modern_plan
         first = self.req(self.admin, '/api/projects', {'action': 'create', 'name': '第一个材料项目'})[1]['projectId']
         with app.database() as db:
-            db.execute('INSERT INTO course_resources VALUES(?,?,?,?,?,?)', ('shared-resource', 1, '清单.txt', 'text/plain', b'shared resource', app.utc_now()))
+            db.execute('INSERT INTO course_resources(id,owner,name,mime,source,created_at) VALUES(?,?,?,?,?,?)', ('shared-resource', 1, '清单.txt', 'text/plain', b'shared resource', app.utc_now()))
         body = {'plan': modern_plan(), 'selectedLesson': 1, 'revision': 0, 'reviewed': True, 'resourceIds': ['shared-resource']}
         self.assertEqual(self.req(self.admin, '/api/lesson-plan/publish', body)[0], 200)
         second = self.req(self.admin, '/api/projects', {'action': 'create', 'name': '第二个材料项目'})[1]['projectId']

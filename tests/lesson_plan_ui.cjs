@@ -58,6 +58,22 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
   await page.evaluate(()=>scrollTo(0,0));await page.screenshot({path:path.join(os.tmpdir(),'maple-project-metadata-desktop.png'),fullPage:true});
   await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'mobile must not overflow');
   await page.evaluate(()=>scrollTo(0,0));await page.screenshot({path:path.join(os.tmpdir(),'maple-project-metadata-mobile.png'),fullPage:true});
+  // A new project can explicitly reuse materials without restoring another project's draft.
+  const fresh={published:{},job:null,fields,resources:[],legacySources:[{id:'unassigned',name:'旧教案.docx',created_at:'2026-10-01'}],historyResources:[{...resources[0],created_at:'2026-10-01'}]};
+  await page.route('**/api/lesson-plan',route=>route.fulfill({json:fresh}));
+  await page.route('**/api/state',route=>route.fulfill({json:{state:{...state,project:'新项目',_projectId:'next'}}}));
+  await page.evaluate(plan=>sessionStorage.setItem('mpt:lesson-draft:v3:1:next',JSON.stringify({revision:0,plan,selected:1,appliedJob:'old',sourceJobId:'old',dirty:true})),plan);
+  await page.reload();await page.locator('#pcProject').waitFor();
+  assert.equal(await page.locator('#pcProject').inputValue(),'新项目');
+  assert.equal(await page.locator('[data-plan-share],#resourceList [data-resource]').count(),0);
+  assert.equal(await page.locator('#planSource details a').getAttribute('href'),'/api/lesson-plan/source?id=unassigned&download=1');
+  assert(!await page.locator('#historyList').isVisible());
+  await page.locator('#resourceHistory summary').click();await page.locator('#historyList [data-resource]').click();
+  assert(await page.locator('#resourceList [data-resource]').isChecked());
+  assert.equal(await page.locator('#resourceList [data-resource-delete]').count(),0);
+  await page.reload();await page.locator('#resourceList [data-resource]').waitFor();
+  assert(await page.locator('#resourceList [data-resource]').isChecked());
+  await page.unroute('**/api/lesson-plan');await page.unroute('**/api/state');
   await page.unroute('**/api/**');
   await page.route('**/api/**',async route=>{
    const url=new URL(route.request().url());let result={};

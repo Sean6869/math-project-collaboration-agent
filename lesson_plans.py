@@ -67,7 +67,19 @@ def initialize(app):
         ''')
         db.execute("UPDATE lesson_jobs SET status='failed', detail='服务重启中断了解析，请重试' WHERE status IN ('inspecting','extracting','analyzing')")
         db.execute('DROP INDEX IF EXISTS lesson_job_owner_busy')
-        db.execute("CREATE UNIQUE INDEX lesson_job_owner_busy ON lesson_jobs(owner) WHERE status IN ('inspecting','extracting','analyzing')")
+        if 'project_scope' not in {row['name'] for row in db.execute('PRAGMA table_info(lesson_jobs)')}:
+            db.execute('ALTER TABLE lesson_jobs ADD COLUMN project_scope TEXT')
+            # Only a unique published reference can identify a legacy job's project.
+            scopes = {}
+            for row in db.execute("SELECT scope,data FROM states WHERE scope='project-plan' OR scope LIKE '%:project-plan'"):
+                job_id = json.loads(row['data']).get('sourceJobId')
+                if job_id:
+                    scopes.setdefault(job_id, []).append(row['scope'])
+            db.executemany('UPDATE lesson_jobs SET project_scope=? WHERE id=?',
+                           [(refs[0], job_id) for job_id, refs in scopes.items() if len(refs) == 1])
+        if 'project_scope' not in {row['name'] for row in db.execute('PRAGMA table_info(course_resources)')}:
+            db.execute('ALTER TABLE course_resources ADD COLUMN project_scope TEXT')
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS lesson_project_busy ON lesson_jobs(owner,project_scope) WHERE status IN ('inspecting','extracting','analyzing')")
         if 'lesson_count' not in {row['name'] for row in db.execute('PRAGMA table_info(lesson_jobs)')}:
             db.execute('ALTER TABLE lesson_jobs ADD COLUMN lesson_count INTEGER NOT NULL DEFAULT 1')
 
@@ -492,10 +504,12 @@ def publish(app, body, owner=None):
         if share is not None and type(share) is not bool:
             raise ValueError('课程材料共享选项无效')
         material = old.get('supportMaterial') if share is not False else None
-        if source_id and share is True:
-            row = db.execute('SELECT name,source FROM lesson_jobs WHERE id=? AND owner=?', (source_id, owner)).fetchone()
+        if source_id:
+            row = db.execute('SELECT name,source FROM lesson_jobs WHERE id=? AND owner=? AND project_scope=?',
+                             (source_id, owner, project_scope)).fetchone()
             if not row:
                 raise ValueError('课程材料不存在或无权发布，请重新上传')
+        if source_id and share:
             material = {'id': secrets.token_hex(16), 'name': row['name']}
             db.execute('INSERT INTO course_material(id,name,source) VALUES(?,?,?)', (material['id'], row['name'], row['source']))
         saved['supportMaterial'] = material
@@ -584,6 +598,7 @@ def handle(app, handler, method, route):
     if not session:
         return True
     owner = session.get('teacherId') or 1
+    scope = app.state_scope('project-plan')
     try:
         if method == 'GET' and route == '/api/lesson-plan/current':
             handler.json_response({'currentLesson': current(app)})
@@ -605,20 +620,35 @@ def handle(app, handler, method, route):
         elif method == 'GET' and route == '/api/lesson-plan/source':
             job_id = parse_qs(urlparse(handler.path).query).get('id', [''])[0]
             with app.database() as db:
-                row = db.execute('SELECT source,name FROM lesson_jobs WHERE id=? AND owner=?', (job_id, owner)).fetchone()
+                # A teacher can recover unassigned pre-upgrade originals, but cannot publish them by job ID.
+                row = db.execute('SELECT source,name FROM lesson_jobs WHERE id=? AND owner=? AND (project_scope=? OR project_scope IS NULL)',
+                                 (job_id, owner, scope)).fetchone()
             if not row:
                 handler.json_response({'error': '教案不存在或无权访问'}, 404)
             else:
                 send_document(handler, row, parse_qs(urlparse(handler.path).query))
         elif method == 'GET' and route == '/api/lesson-plan':
+            published = app.state_get('project-plan')
+            shared_ids = {item['id'] for item in published.get('supportResources', [])}
+            resources, history = [], []
             with app.database() as db:
-                job = db.execute('SELECT id,name,status,detail,result,pages,lesson_count AS lessonCount FROM lesson_jobs WHERE owner=? ORDER BY created_at DESC,rowid DESC LIMIT 1', (owner,)).fetchone()
-                resources = db.execute('SELECT id,name,mime,created_at FROM course_resources WHERE owner=? ORDER BY created_at DESC', (owner,)).fetchall()
+                job = db.execute('SELECT id,name,status,detail,result,pages,lesson_count AS lessonCount FROM lesson_jobs '
+                                 'WHERE owner=? AND project_scope=? ORDER BY rowid DESC LIMIT 1', (owner, scope)).fetchone()
+                legacy = db.execute('SELECT id,name,created_at FROM lesson_jobs WHERE owner=? AND project_scope IS NULL ORDER BY rowid DESC',
+                                    (owner,)).fetchall()
+                for row in db.execute('SELECT id,name,mime,created_at,project_scope FROM course_resources WHERE owner=? ORDER BY rowid DESC', (owner,)):
+                    item = dict(row)
+                    origin = item.pop('project_scope')
+                    if origin == scope or item['id'] in shared_ids:
+                        item['reused'] = origin is not None and origin != scope
+                        resources.append(item)
+                    else:
+                        history.append(item)
             data = dict(job) if job else None
             if data:
                 data['result'] = json.loads(data['result']) if data['result'] else None
-            handler.json_response({'published': app.state_get('project-plan'), 'job': data, 'fields': INFO_FIELDS,
-                                   'resources': [dict(row) for row in resources]})
+            handler.json_response({'published': published, 'job': data, 'fields': INFO_FIELDS,
+                                   'resources': resources, 'historyResources': history, 'legacySources': [dict(row) for row in legacy]})
         elif method == 'POST' and route == '/api/lesson-plan/resources':
             body = handler.read_json(15 * 1024 * 1024)
             name = str(body.get('name', '')).replace('\\', '/').split('/')[-1][:180]
@@ -634,18 +664,19 @@ def handle(app, handler, method, route):
             resource_id = secrets.token_hex(16)
             mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
             with app.database() as db:
-                db.execute('INSERT INTO course_resources(id,owner,name,mime,source,created_at) VALUES(?,?,?,?,?,?)',
-                           (resource_id, owner, name, mime, raw, app.utc_now()))
+                db.execute('INSERT INTO course_resources(id,owner,name,mime,source,created_at,project_scope) VALUES(?,?,?,?,?,?,?)',
+                           (resource_id, owner, name, mime, raw, app.utc_now(), scope))
             handler.json_response({'id': resource_id, 'name': name, 'mime': mime}, 201)
         elif method == 'DELETE' and route.startswith('/api/lesson-plan/resources/'):
             resource_id = route.rsplit('/', 1)[-1]
             with app.database() as db:
                 db.execute('BEGIN IMMEDIATE')
-                row = db.execute('SELECT id FROM course_resources WHERE id=? AND owner=?', (resource_id, owner)).fetchone()
+                row = db.execute('SELECT id FROM course_resources WHERE id=? AND owner=? AND (project_scope IS NULL OR project_scope=?)',
+                                 (resource_id, owner, scope)).fetchone()
                 if not row:
                     handler.json_response({'error': '课程材料不存在或无权删除'}, 404)
                     return True
-                for other in db.execute("SELECT data FROM states WHERE scope<>? AND (scope='project-plan' OR scope LIKE '%:project-plan')", (app.state_scope('project-plan'),)):
+                for other in db.execute("SELECT data FROM states WHERE scope<>? AND (scope='project-plan' OR scope LIKE '%:project-plan')", (scope,)):
                     if any(item.get('id') == resource_id for item in json.loads(other['data']).get('supportResources', [])):
                         handler.json_response({'error': '该材料仍在其他项目中发布，请先取消对应项目的材料共享'}, 409)
                         return True
@@ -657,59 +688,26 @@ def handle(app, handler, method, route):
         elif method == 'DELETE' and route.startswith('/api/lesson-plan/source/'):
             job_id = route.rsplit('/', 1)[-1]
             with app.database() as db:
-                row = db.execute('SELECT id FROM lesson_jobs WHERE id=? AND owner=?', (job_id, owner)).fetchone()
-                if not row:
+                deleted = db.execute('DELETE FROM lesson_jobs WHERE id=? AND owner=? AND project_scope=?', (job_id, owner, scope))
+                if not deleted.rowcount:
                     handler.json_response({'error': '教案不存在或无权删除'}, 404)
                     return True
-                db.execute('DELETE FROM lesson_jobs WHERE id=? AND owner=?', (job_id, owner))
-            published = app.state_get('project-plan')
-            if (published.get('supportMaterial') or {}).get('id') == job_id:
-                published['supportMaterial'] = None
-                app.state_put('project-plan', published)
             handler.json_response({'ok': True})
         elif method == 'POST' and route == '/api/lesson-plan/publish':
             handler.json_response(publish(app, handler.read_json(), owner))
-        elif method == 'POST' and route == '/api/lesson-plan/inspect':
+        elif method == 'POST' and route in ('/api/lesson-plan/inspect', '/api/lesson-plan/analyze'):
             body = handler.read_json(15 * 1024 * 1024)
-            if not os.environ.get('ARK_API_KEY'):
-                raise ValueError('尚未配置豆包 ARK_API_KEY，请联系管理员')
-            name = str(body.get('name', '')).replace('\\', '/').split('/')[-1][:180]
-            try:
-                raw = base64.b64decode(body.get('content', ''), validate=True)
-            except (ValueError, TypeError) as exc:
-                raise ValueError('文件编码无效') from exc
-            if not raw or len(raw) > MAX_FILE or Path(name).suffix.lower() not in ('.pdf', '.docx'):
-                raise ValueError('请上传10MB以内的PDF或DOCX教案')
-            if not SLOTS.acquire(blocking=False):
-                raise ValueError('当前解析任务较多，请稍后重试')
-            job_id = secrets.token_hex(16)
-            try:
-                with app.database() as db:
-                    busy = db.execute("SELECT 1 FROM lesson_jobs WHERE owner=? AND status IN ('inspecting','extracting','analyzing')", (owner,)).fetchone()
-                    if busy:
-                        raise ValueError('您已有教案正在处理，请等待完成')
-                    db.execute('INSERT INTO lesson_jobs(id,owner,name,source,status,detail,created_at,lesson_count) VALUES(?,?,?,?,?,?,?,?)',
-                               (job_id, owner, name, raw, 'inspecting', 'AI正在判断合适的总课时数', app.utc_now(), 1))
-                    db.execute('DELETE FROM lesson_jobs WHERE owner=? AND id NOT IN (SELECT id FROM lesson_jobs WHERE owner=? ORDER BY rowid DESC LIMIT 5)', (owner, owner))
-                threading.Thread(target=run_inspection, args=(app, job_id), daemon=True).start()
-            except sqlite3.IntegrityError as exc:
-                SLOTS.release()
-                raise ValueError('您已有教案正在处理，请等待完成') from exc
-            except Exception:
-                SLOTS.release()
-                raise
-            handler.json_response({'id': job_id}, 202)
-        elif method == 'POST' and route == '/api/lesson-plan/analyze':
-            body = handler.read_json(15 * 1024 * 1024)
-            lesson_count = body.get('lessonCount')
+            inspect = route.endswith('/inspect')
+            lesson_count = 1 if inspect else body.get('lessonCount')
             if type(lesson_count) is not int or not 1 <= lesson_count <= 30:
                 raise ValueError('请先确定总课时数（1—30节）')
             if not os.environ.get('ARK_API_KEY'):
                 raise ValueError('尚未配置豆包 ARK_API_KEY，请联系管理员')
-            retry = body.get('retryId')
+            retry = None if inspect else body.get('retryId')
             if retry:
                 with app.database() as db:
-                    row = db.execute('SELECT * FROM lesson_jobs WHERE id=? AND owner=?', (retry, owner)).fetchone()
+                    row = db.execute('SELECT name,source,status FROM lesson_jobs WHERE id=? AND owner=? AND project_scope=?',
+                                     (retry, owner, scope)).fetchone()
                 if not row or row['status'] not in ('inspected', 'ready', 'failed'):
                     raise ValueError('该教案不可重试，可能仍在解析')
                 name, raw = row['name'], row['source']
@@ -724,19 +722,18 @@ def handle(app, handler, method, route):
             if not SLOTS.acquire(blocking=False):
                 raise ValueError('当前解析任务较多，请稍后重试')
             job_id = secrets.token_hex(16)
+            status, detail, worker = (('inspecting', 'AI正在判断合适的总课时数', run_inspection) if inspect else
+                                      ('extracting', '正在提取教案文字与图表', run_job))
             try:
                 with app.database() as db:
-                    busy = db.execute("SELECT 1 FROM lesson_jobs WHERE owner=? AND status IN ('inspecting','extracting','analyzing')", (owner,)).fetchone()
-                    if busy:
-                        raise ValueError('您已有教案正在解析，请等待完成')
-                    db.execute('INSERT INTO lesson_jobs(id,owner,name,source,status,detail,created_at,lesson_count) VALUES(?,?,?,?,?,?,?,?)',
-                               (job_id, owner, name, raw, 'extracting', '正在提取教案文字与图表', app.utc_now(), lesson_count))
-                    # Keep the latest five private source files per teacher.
-                    db.execute('DELETE FROM lesson_jobs WHERE owner=? AND id NOT IN (SELECT id FROM lesson_jobs WHERE owner=? ORDER BY rowid DESC LIMIT 5)', (owner, owner))
-                threading.Thread(target=run_job, args=(app, job_id), daemon=True).start()
+                    db.execute('INSERT INTO lesson_jobs(id,owner,project_scope,name,source,status,detail,created_at,lesson_count) '
+                               'VALUES(?,?,?,?,?,?,?,?,?)', (job_id, owner, scope, name, raw, status, detail, app.utc_now(), lesson_count))
+                    db.execute('DELETE FROM lesson_jobs WHERE rowid IN (SELECT rowid FROM lesson_jobs '
+                               'WHERE owner=? AND project_scope=? ORDER BY rowid DESC LIMIT -1 OFFSET 5)', (owner, scope))
+                threading.Thread(target=worker, args=(app, job_id), daemon=True).start()
             except sqlite3.IntegrityError as exc:
                 SLOTS.release()
-                raise ValueError('您已有教案正在解析，请等待完成') from exc
+                raise ValueError('本项目已有教案正在处理，请等待完成') from exc
             except Exception:
                 SLOTS.release()
                 with app.database() as db:
