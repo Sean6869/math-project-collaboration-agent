@@ -29,7 +29,7 @@ def main():
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"
         try:
-            pages = sorted(path for path in ROOT.rglob("*.html") if "vendor" not in path.relative_to(ROOT).parts)
+            pages = [ROOT / "index.html", *sorted(ROOT.glob("teacher/*.html")), *sorted(ROOT.glob("student/*.html"))]
             for path in pages:
                 route = "/" + quote(path.relative_to(ROOT).as_posix(), safe="/")
                 with urllib.request.urlopen(base + route, timeout=3) as response:

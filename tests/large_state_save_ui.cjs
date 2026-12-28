@@ -27,6 +27,13 @@ const { chromium } = require('playwright');
   assert.deepEqual((await readState()).preparationChecks, { goal: false, materials: false, rules: false });
   await page.reload();
   for (const key of ['goal', 'materials', 'rules']) assert.equal(await page.locator('#prep-' + key).isChecked(), false);
+  // Reverting a change must also remove the earlier autosaved draft.
+  const goal = page.locator('#prep-goal');
+  await goal.check();
+  await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith('mpt:draft:v3:')));
+  await goal.uncheck();
+  await page.reload();
+  assert.equal(await goal.isChecked(), false, 'An undone check must not reappear on reload');
   for (const key of ['goal', 'materials', 'rules']) await page.locator('#prep-' + key).check();
   await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith('mpt:draft:v3:')));
   await page.reload();
@@ -51,6 +58,10 @@ const { chromium } = require('playwright');
    data: { state: { ...await readState(), product: { claim: '提前填写未开放阶段的成果' } } }
   });
   assert.equal(forbidden.status(), 409, 'Future-stage edits must remain blocked');
+  await page.locator('[data-work="problem"]').fill('退出前的临时草稿');
+  await page.locator('[data-logout]').click();
+  await page.waitForURL(base + '/?current');
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('mpt:draft:'))), false);
   assert.deepEqual(errors, []);
   console.log('PASS: >64KiB real HTTP saves, refreshed checks, cross-page save and failed-save retry');
  } finally {

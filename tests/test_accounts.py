@@ -352,6 +352,10 @@ class AccountsTest(unittest.TestCase):
         with app.database() as db:
             reused = db.execute('SELECT class_id FROM project_classes WHERE project_id=?', (second['projectId'],)).fetchone()[0]
         self.assertEqual(reused, cid)
+        status, data = self.req(self.admin, '/api/projects', dict(body, name='人数填错的项目', groupCount=12))
+        self.assertEqual(status, 409, data)
+        self.assertEqual(data['state']['groupCount'], 3)
+        self.assertEqual(len(self.req(self.admin, '/api/projects')[1]['projects']), 2)
         self.assertEqual(self.req(self.admin, '/api/projects', dict(body, className='   '))[0], 400)
 
     def test_student_code_login_does_not_require_class_context(self):

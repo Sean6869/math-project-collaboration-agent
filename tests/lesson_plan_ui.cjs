@@ -103,7 +103,23 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
   const completeTeacherConfig=state.teacherConfig;state.teacherConfig={mathTopic:'旧版线上状态'};
   await page.goto(base+'/student/stage1-materials.html');await page.locator('#savePrep').waitFor();
   assert.equal(await page.getByText('平台暂时不可用',{exact:true}).count(),0,'partial legacy state must be normalized');
+  const syncLesson=()=>page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#prep-goal').check();
+  state.currentLesson={...state.currentLesson,revision:4,projectInfo:{...project,projectSummary:'第二轮任务'},supportMaterials:resources};
+  await syncLesson();
+  await page.waitForFunction(()=>document.querySelector('#lessonFiles .stage1-material-item'));
+  assert.equal(await page.locator('#lessonSummary').textContent(),'第二轮任务');
+  assert(await page.locator('#prep-goal').isChecked());
+  state.currentLesson.supportMaterials=[];
+  await syncLesson();
+  await page.waitForFunction(()=>document.querySelector('#lessonFiles .stage1-materials-empty'));
+  assert.equal(await page.locator('.material-dock').count(),0);
+  assert(await page.locator('#prep-goal').isChecked());
   state.teacherConfig=completeTeacherConfig;
+  await page.goto(base+'/student/dashboard.html');await page.locator('.dashboard-resource-list').waitFor();
+  state.currentLesson.supportMaterials=resources;
+  await syncLesson();
+  await page.locator('.dashboard-resource-list').filter({hasText:'采购清单.txt'}).waitFor();
   // Render every teacher/student entry after the shared UI cleanup.
   await page.unroute('**/api/**');
   let auditRole='student';state.currentStage=5;state.classTargetStage=5;

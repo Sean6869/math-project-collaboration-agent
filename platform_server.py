@@ -3277,6 +3277,12 @@ class Handler(SimpleHTTPRequestHandler):
                 if classroom_row:
                     class_id = classroom_row["id"]
                     project_group_count = classroom_row["group_count"]
+                    if "groupCount" in body and requested_group_count != project_group_count:
+                        self.json_response({
+                            "code": "class_group_count", "state": {"groupCount": project_group_count},
+                            "error": f"{class_name}已有{project_group_count}个小组。请确认小组数量后再创建。",
+                        }, HTTPStatus.CONFLICT)
+                        return
                 else:
                     class_id = secrets.token_hex(12)
                     project_group_count = requested_group_count
@@ -3825,7 +3831,6 @@ class Handler(SimpleHTTPRequestHandler):
             )
             if not thread:
                 raise ValueError("求助主题不存在或已被清理")
-            group_state["activeHelpThreadId"] = thread["id"]
         raw_issue_type = str(body.get("type", "")).strip()
         if thread:
             issue_type = raw_issue_type[:80] or str(thread.get("type", "其他"))[:80]
@@ -3840,7 +3845,8 @@ class Handler(SimpleHTTPRequestHandler):
                 raise ValueError("当前没有进行中的求助主题")
             thread["status"] = "resolved"
             thread["resolvedAt"] = utc_now()
-            group_state["activeHelpThreadId"] = ""
+            if group_state.get("activeHelpThreadId") == thread["id"]:
+                group_state["activeHelpThreadId"] = ""
             class_saved = state_get("class")
             for q in class_saved.get("queue", []):
                 if q.get("threadId") == thread["id"] and q.get("group") == group:

@@ -598,6 +598,8 @@ def route(app, handler, method, path):
                 if outcome == 'resolved':
                     thread['status'] = 'resolved'
                     thread['resolvedAt'] = app.utc_now()
+                    if data.get('activeHelpThreadId') == thread['id']:
+                        data['activeHelpThreadId'] = ''
                 elif outcome == 'unresolved':
                     thread['status'] = 'active'
                     thread['currentLevel'] = min(3, int(thread.get('currentLevel', 1)))
@@ -616,6 +618,8 @@ def route(app, handler, method, path):
                 if not row:
                     raise ValueError('求助不存在。')
                 previous_handling = row.get('handling', 'received')
+                if row.get('resolved'):
+                    raise ValueError('小组已关闭这条求助，请刷新列表。')
                 row['handling'] = str(body.get('handling', 'received'))
                 if row['handling'] not in ('received', 'viewed', 'processing', 'visiting', 'broadcast', 'handled'):
                     raise ValueError('处理状态无效。')

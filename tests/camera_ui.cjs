@@ -63,6 +63,16 @@ const {chromium}=require('playwright');
   assert.equal(await page.locator('#recordFile').evaluate(el=>el.files.length),1);
   await page.locator('#saveRecord').click();await page.locator('[data-edit-record]').first().waitFor();
   state=(await (await context.request.get(base+'/api/state')).json()).state;assert.equal(state.evidence.length,1);assert(state.evidence[0].file.id);
+  // A new record's draft belongs only to that form, never to an existing record.
+  await page.locator('#newRecord').click();
+  await page.locator('#recordText').fill('新记录未保存的内容');
+  await page.reload();
+  await page.locator('[data-edit-record]').first().click();
+  assert.equal(await page.locator('#recordText').inputValue(),state.evidence[0].text);
+  await page.locator('.modal-mask [data-close]').click();
+  await page.locator('#newRecord').click();
+  assert.equal(await page.locator('#recordText').inputValue(),'新记录未保存的内容');
+  await page.locator('.modal-mask [data-close]').click();
   // File selection remains available alongside the camera; OCR is explicit.
   await page.goto(base+'/student/ai.html');await page.locator('#aiPrompt').fill('帮我们核对图中的单位');
   const select=page.waitForEvent('filechooser');await page.locator('[data-select-photo]').click();const fileChooser=await select;
