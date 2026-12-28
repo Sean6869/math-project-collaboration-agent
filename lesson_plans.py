@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 import urllib.error
@@ -590,6 +591,53 @@ def send_document(handler, row, query):
     handler.wfile.write(content)
 
 
+# The HTTP server serves all requests in one process. Only complete files reach SQLite.
+PARTS = {}
+PARTS_LOCK = threading.Lock()
+
+
+def read_upload(handler, body, owner, scope, route):
+    name = str(body.get('name', '')).replace('\\', '/').split('/')[-1][:180]
+    try:
+        raw = base64.b64decode(body.get('content', ''), validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError('文件编码无效') from exc
+    total, offset = body.get('size', len(raw)), body.get('offset', 0)
+    if type(total) is not int or not 0 < total <= MAX_FILE or not raw:
+        raise ValueError('请上传10MB以内的非空文件')
+    if type(offset) is not int or offset < 0 or offset + len(raw) > total:
+        raise ValueError('文件分片长度无效')
+    if len(raw) == total:
+        return name, raw
+
+    upload_id = str(body.get('uploadId', '')) if offset else secrets.token_hex(16)
+    key = (owner, scope, route, name, total, upload_id)
+    with PARTS_LOCK:
+        now = time.monotonic()
+        for stale, (updated, stream) in list(PARTS.items()):
+            if now - updated > 300:
+                PARTS.pop(stale)
+                stream.close()
+        if offset:
+            if key not in PARTS or PARTS[key][1].tell() != offset:
+                raise ValueError('文件分片不连续，请重新上传')
+            _, stream = PARTS.pop(key)
+        else:
+            if len(PARTS) >= 32:
+                raise ValueError('上传任务较多，请稍后重试')
+            stream = tempfile.TemporaryFile()
+        stream.write(raw)
+        pending = stream.tell() < total
+        if pending:
+            PARTS[key] = (now, stream)
+    if pending:
+        handler.json_response({'uploadId': upload_id}, 202)
+        return name, None
+    with stream:
+        stream.seek(0)
+        return name, stream.read()
+
+
 def handle(app, handler, method, route):
     """Return True only for this feature's routes; all require authenticated users."""
     if not route.startswith('/api/lesson-plan'):
@@ -651,16 +699,11 @@ def handle(app, handler, method, route):
                                    'resources': resources, 'historyResources': history, 'legacySources': [dict(row) for row in legacy]})
         elif method == 'POST' and route == '/api/lesson-plan/resources':
             body = handler.read_json(15 * 1024 * 1024)
-            name = str(body.get('name', '')).replace('\\', '/').split('/')[-1][:180]
-            suffix = Path(name).suffix.lower()
-            if suffix not in ('.pdf', '.docx', '.txt', '.md', '.csv', '.png', '.jpg', '.jpeg', '.webp'):
+            name, raw = read_upload(handler, body, owner, scope, route)
+            if raw is None:
+                return True
+            if Path(name).suffix.lower() not in ('.pdf', '.docx', '.txt', '.md', '.csv', '.png', '.jpg', '.jpeg', '.webp'):
                 raise ValueError('支持PDF、DOCX、文本、表格和常用图片材料')
-            try:
-                raw = base64.b64decode(body.get('content', ''), validate=True)
-            except (ValueError, TypeError) as exc:
-                raise ValueError('文件编码无效') from exc
-            if not raw or len(raw) > MAX_FILE:
-                raise ValueError('课程材料必须为10MB以内的非空文件')
             resource_id = secrets.token_hex(16)
             mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
             with app.database() as db:
@@ -712,12 +755,10 @@ def handle(app, handler, method, route):
                     raise ValueError('该教案不可重试，可能仍在解析')
                 name, raw = row['name'], row['source']
             else:
-                name = str(body.get('name', '')).replace('\\', '/').split('/')[-1][:180]
-                try:
-                    raw = base64.b64decode(body.get('content', ''), validate=True)
-                except (ValueError, TypeError) as exc:
-                    raise ValueError('文件编码无效') from exc
-                if not raw or len(raw) > MAX_FILE or Path(name).suffix.lower() not in ('.pdf', '.docx'):
+                name, raw = read_upload(handler, body, owner, scope, route)
+                if raw is None:
+                    return True
+                if Path(name).suffix.lower() not in ('.pdf', '.docx'):
                     raise ValueError('请上传10MB以内的PDF或DOCX教案')
             if not SLOTS.acquire(blocking=False):
                 raise ValueError('当前解析任务较多，请稍后重试')

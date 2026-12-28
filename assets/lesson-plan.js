@@ -74,29 +74,67 @@ async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async 
  function changed(){read();dirty=true;stash();$('planSaveStatus').textContent='未保存'}
  $('projectCard').querySelectorAll('input,textarea').forEach(el=>el.addEventListener('input',changed));
  $('pcLesson').onchange=()=>{read();selected=Number($('pcLesson').value);paint();dirty=true;stash();$('planSaveStatus').textContent='未保存'};
+ // Keep the JSON body below 1 MiB even after base64 encoding.
+ async function uploadFile(route,file){
+  if(!file.size||file.size>10*1024*1024)throw new Error('文件为空或超过10MB');
+  let size=512*1024,uploadId;
+  for(let offset=0;offset<file.size;){
+   const part=file.slice(offset,offset+size);
+   const content=await new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(reader.result.split(',')[1]);
+    reader.onerror=()=>reject(new Error('文件读取失败'));
+    reader.readAsDataURL(part);
+   });
+   try{
+    const result=await api('/api/lesson-plan/'+route,{method:'POST',body:JSON.stringify({name:file.name,content,size:file.size,offset,uploadId})});
+    offset+=part.size;
+    if(offset===file.size)return result;
+    uploadId=result.uploadId;
+   }catch(error){
+    if(error.status!==413)throw error;
+    if(part.size<=64*1024)throw new Error('服务器拒绝上传（413），请检查上传大小限制');
+    size=Math.floor(part.size/2);
+   }
+  }
+ }
  $('resourceUpload').onclick=async()=>{
-  const files=[...$('resourceFile').files];if(!files.length){toast('请选择课程材料');return}
-  if(files.some(file=>!file.size||!file.type.startsWith('image/')&&file.size>10*1024*1024)){toast('每份材料必须为10MB以内的非空文件');return}
-  const button=$('resourceUpload');button.disabled=true;button.textContent='正在上传…';
+  const input=$('resourceFile'),files=[...input.files];
+  if(!files.length){toast('请选择课程材料');return}
+  const button=$('resourceUpload'),camera=resourceSource.querySelector('[data-open-camera]');
+  input.disabled=button.disabled=true;
+  if(camera)camera.disabled=true;
+  let done=0;
   try{
    for(const original of files){
-    const file=await prepareImage(original);
-    const content=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',')[1]);reader.onerror=()=>reject(new Error('文件读取失败'));reader.readAsDataURL(file)});
-    const saved=await api('/api/lesson-plan/resources',{method:'POST',body:JSON.stringify({name:file.name,content})});resources.unshift(saved);resourceIds.unshift(saved.id);
+    button.textContent=(done+1)+'/'+files.length;
+    const saved=await uploadFile('resources',await prepareImage(original));
+    resources.unshift(saved);resourceIds.unshift(saved.id);done++;
+    dirty=true;stash();renderResources();$('planSaveStatus').textContent='材料待发布';
    }
-   dirty=true;stash();renderResources();$('resourceFile').value='';$('resourceFileStatus').value='';$('planSaveStatus').textContent='材料待发布';toast('课程材料已上传');
-  }catch(e){toast(e.message)}finally{button.disabled=false;button.textContent='上传材料'}
+   toast('课程材料已上传');
+  }catch(e){toast('第'+(done+1)+'份上传失败：'+e.message)}
+  finally{
+   input.disabled=button.disabled=false;
+   if(camera)camera.disabled=false;
+   button.textContent='上传材料';
+   if(done===files.length)input.value='';
+   else if(done){
+    const remaining=new DataTransfer();
+    for(const file of files.slice(done))remaining.items.add(file);
+    input.files=remaining.files;
+   }
+   input.dispatchEvent(new Event('change',{bubbles:true}));
+  }
  };
  function setBusy(value){
   busy=value;
   $('planFile').disabled=busy;$('planTotal').disabled=busy;$('planAnalyze').disabled=busy||!job?.id;
  }
  async function inspect(file){
-  if(!file.size||file.size>10*1024*1024){toast('请选择10MB以内的非空教案');$('planFile').value='';$('planFileStatus').value='';return}
   setBusy(true);$('planStatus').textContent='正在上传教案，AI将先判断合适的总课时数…';
   try{
-   const content=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',')[1]);reader.onerror=()=>reject(new Error('文件读取失败'));reader.readAsDataURL(file)});
-   const result=await api('/api/lesson-plan/inspect',{method:'POST',body:JSON.stringify({name:file.name,content})});pendingJob=result.id;sourceJobId=result.id;await poll();
+   const result=await uploadFile('inspect',file);pendingJob=result.id;sourceJobId=result.id;await poll();
   }catch(e){$('planStatus').textContent=e.message;setBusy(false)}
  }
  $('planFile').onchange=()=>{const file=$('planFile').files[0];$('planFileStatus').value=file?.name||'';if(file){$('planFile').value='';inspect(file)}};

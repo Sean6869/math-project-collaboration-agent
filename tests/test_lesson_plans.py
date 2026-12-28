@@ -310,6 +310,22 @@ class LessonPlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             plans.validate_plan(value)
 
+    def test_upload_parts_must_match_project_teacher_route_and_offset(self):
+        handler = mock.Mock()
+        body = {'name': '资料.pdf', 'content': 'YWI=', 'size': 4}
+        route = '/api/lesson-plan/resources'
+        self.assertIsNone(plans.read_upload(handler, body, 1, 'one', route)[1])
+        part = dict(body, offset=2, uploadId=handler.json_response.call_args.args[0]['uploadId'], content='Y2Q=')
+        for owner, project, path in [(2, 'one', route), (1, 'two', route), (1, 'one', '/api/lesson-plan/inspect')]:
+            with self.assertRaises(ValueError):
+                plans.read_upload(handler, part, owner, project, path)
+        for change in [{'offset': 1}, {'size': plans.MAX_FILE + 1}]:
+            with self.assertRaises(ValueError):
+                plans.read_upload(handler, dict(part, **change), 1, 'one', route)
+        self.assertEqual(plans.read_upload(handler, part, 1, 'one', route), ('资料.pdf', b'abcd'))
+        with self.assertRaises(ValueError):
+            plans.read_upload(handler, part, 1, 'one', route)
+
     def test_authenticated_async_upload_review_publish_and_source_is_private(self):
         app.initialize_platform('lesson_teacher', 'LessonTeacher#2026', count=3)
         self.server = app.ThreadingHTTPServer(('127.0.0.1', 0), app.Handler)
