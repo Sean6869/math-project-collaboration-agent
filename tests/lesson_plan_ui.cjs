@@ -51,9 +51,13 @@ const state={className:'七年级测试班',project:'原项目',groupCount:3,gro
   await page.locator('#saveProject').click();await page.waitForFunction(()=>document.querySelector('#planSaveStatus')?.textContent.includes('已发布'));
   assert.match(await page.locator('#planStatus').textContent(),/已发布第2课时/);
   assert.equal(publishCalls,1);assert.equal(published.selectedLesson,2);assert.equal(published.plan.lessons[1].projectInfo.learningObjectives,'第二课时人工审核目标');
+  await page.locator('#planFile').setInputFiles({name:'上传失败.docx',mimeType:'application/octet-stream',buffer:Buffer.alloc(0)});
+  await page.locator('#planStatus').filter({hasText:'文件为空'}).waitFor();
+  assert.equal(await page.locator('#planFileStatus').inputValue(),'采购.docx');
   await page.locator('#planFile').setInputFiles({name:'新教案.docx',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',buffer:Buffer.from('mock document')});await page.waitForFunction(()=>document.querySelector('#planStatus').textContent.includes('建议4课时'));assert.equal(await page.locator('#planTotal').inputValue(),'4');
   await page.locator('#planAnalyze').click();await page.waitForFunction(()=>document.querySelector('#planStatus').textContent.includes('超时'));
   assert.equal(await page.getByLabel('学习目标',{exact:true}).inputValue(),'第二课时人工审核目标');assert.equal(await page.locator('[data-material-preview]').count(),2);
+  assert.equal(await page.locator('[data-plan-share]').isChecked(),false);
   assert.equal(await page.locator('#planRetry').count(),0);await page.locator('#planTotal').fill('3');await page.locator('#planAnalyze').click();await page.waitForFunction(()=>document.querySelector('#planSaveStatus')?.textContent==='已填入，待保存');assert.equal(publishCalls,1);assert.equal(analyzeCalls,2);
   await page.evaluate(()=>scrollTo(0,0));await page.screenshot({path:path.join(os.tmpdir(),'maple-project-metadata-desktop.png'),fullPage:true});
   await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'mobile must not overflow');

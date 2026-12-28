@@ -13,7 +13,7 @@ function normalize(source){
  plan.lessons=plan.lessons.map(l=>({projectInfo:info(l.projectInfo||{...plan,title:plan.title||l.title,mathTopic:l.mathFocus||plan.mathTopic||'',standard:l.objectives||plan.standard||''})}));
  return plan;
 }
-async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async file=>file}){
+async function mount({s,api,uploadFile,createRequestId,esc,toast,refreshState,teacherId,prepareImage=async file=>file}){
  const $=id=>document.getElementById(id),snapshot=await api('/api/lesson-plan');
  const fields=snapshot.fields,fieldId=key=>key==='title'?'pcProject':'pc-'+key;
  let revision=snapshot.published.revision||0,job=snapshot.job,selected=snapshot.published.selectedLesson||1,publishedSourceJobId=snapshot.published.sourceJobId||null;
@@ -25,7 +25,7 @@ async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async 
  const cacheKey='mpt:lesson-draft:v3:'+teacherId+':'+s._projectId;
  try{
   const saved=JSON.parse(sessionStorage.getItem(cacheKey)||'null'),draftJob=saved?.sourceJobId||saved?.appliedJob;
-  if(saved?.revision===revision&&(!draftJob||draftJob===job?.id||draftJob===publishedSourceJobId)){
+  if(saved?.revision===revision&&(!draftJob||draftJob===job?.id||draftJob===publishedSourceJobId||(saved.pendingJob&&saved.pendingJob===job?.id))){
    plan=normalize(saved.plan);selected=saved.selected;appliedJob=saved.appliedJob;pendingJob=saved.pendingJob;
    sourceJobId=saved.sourceJobId||null;shareSource=saved.shareSource??shareSource;resourceIds=saved.resourceIds??resourceIds;dirty=!!saved.dirty;
   }
@@ -74,41 +74,17 @@ async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async 
  function changed(){read();dirty=true;stash();$('planSaveStatus').textContent='未保存'}
  $('projectCard').querySelectorAll('input,textarea').forEach(el=>el.addEventListener('input',changed));
  $('pcLesson').onchange=()=>{read();selected=Number($('pcLesson').value);paint();dirty=true;stash();$('planSaveStatus').textContent='未保存'};
- // Keep the JSON body below 1 MiB even after base64 encoding.
- async function uploadFile(route,file){
-  if(!file.size||file.size>10*1024*1024)throw new Error('文件为空或超过10MB');
-  let size=512*1024,uploadId;
-  for(let offset=0;offset<file.size;){
-   const part=file.slice(offset,offset+size);
-   const content=await new Promise((resolve,reject)=>{
-    const reader=new FileReader();
-    reader.onload=()=>resolve(reader.result.split(',')[1]);
-    reader.onerror=()=>reject(new Error('文件读取失败'));
-    reader.readAsDataURL(part);
-   });
-   try{
-    const result=await api('/api/lesson-plan/'+route,{method:'POST',body:JSON.stringify({name:file.name,content,size:file.size,offset,uploadId})});
-    offset+=part.size;
-    if(offset===file.size)return result;
-    uploadId=result.uploadId;
-   }catch(error){
-    if(error.status!==413)throw error;
-    if(part.size<=64*1024)throw new Error('服务器拒绝上传（413），请检查上传大小限制');
-    size=Math.floor(part.size/2);
-   }
-  }
- }
  $('resourceUpload').onclick=async()=>{
   const input=$('resourceFile'),files=[...input.files];
   if(!files.length){toast('请选择课程材料');return}
   const button=$('resourceUpload'),camera=resourceSource.querySelector('[data-open-camera]');
-  input.disabled=button.disabled=true;
+  input.disabled=button.disabled=$('saveProject').disabled=true;
   if(camera)camera.disabled=true;
   let done=0;
   try{
    for(const original of files){
     button.textContent=(done+1)+'/'+files.length;
-    const saved=await uploadFile('resources',await prepareImage(original));
+    const saved=await uploadFile('/api/lesson-plan/resources',await prepareImage(original));
     resources.unshift(saved);resourceIds.unshift(saved.id);done++;
     dirty=true;stash();renderResources();$('planSaveStatus').textContent='材料待发布';
    }
@@ -116,6 +92,7 @@ async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async 
   }catch(e){toast('第'+(done+1)+'份上传失败：'+e.message)}
   finally{
    input.disabled=button.disabled=false;
+   $('saveProject').disabled=busy;
    if(camera)camera.disabled=false;
    button.textContent='上传材料';
    if(done===files.length)input.value='';
@@ -129,15 +106,16 @@ async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async 
  };
  function setBusy(value){
   busy=value;
-  $('planFile').disabled=busy;$('planTotal').disabled=busy;$('planAnalyze').disabled=busy||!job?.id;
+  $('saveProject').disabled=busy||$('resourceUpload').disabled;
+  $('planApply').disabled=busy;$('planFile').disabled=busy;$('planTotal').disabled=busy;$('planAnalyze').disabled=busy||!job?.id;
  }
  async function inspect(file){
   setBusy(true);$('planStatus').textContent='正在上传教案，AI将先判断合适的总课时数…';
   try{
-   const result=await uploadFile('inspect',file);pendingJob=result.id;sourceJobId=result.id;await poll();
-  }catch(e){$('planStatus').textContent=e.message;setBusy(false)}
+   const result=await uploadFile('/api/lesson-plan/inspect',file);pendingJob=result.id;stash();await poll();
+  }catch(e){$('planFileStatus').value=job?.name||'';$('planStatus').textContent=e.message;setBusy(false)}
  }
- $('planFile').onchange=()=>{const file=$('planFile').files[0];$('planFileStatus').value=file?.name||'';if(file){$('planFile').value='';inspect(file)}};
+ $('planFile').onchange=()=>{const file=$('planFile').files[0];if(file){$('planFileStatus').value=file.name;$('planFile').value='';inspect(file)}};
  function applyResult(force=false){
   if(job?.status!=='ready'||appliedJob===job.id)return;
   if((dirty||revision>0)&&pendingJob!==job.id&&!force){$('planApply').hidden=false;return}
@@ -146,18 +124,22 @@ async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async 
  }
  $('planApply').onclick=()=>{if(!dirty||confirm('替换当前未保存的项目基本信息？'))applyResult(true)};
  function preview(){
+  $('planFileStatus').value=job?.name||'';
+  $('planApply').hidden=true;
   setBusy(['inspecting','extracting','analyzing'].includes(job?.status));
   if(job?.status==='inspected'&&inspectedJob!==job.id){inspectedJob=job.id;$('planTotal').value=job.lessonCount}
   const publishedJob=revision>0&&job?.status==='ready'&&publishedSourceJobId===job.id;
   $('planStatus').textContent=publishedJob&&!dirty?'解析完成，已发布第'+selected+'课时':job?.detail||'';
   applyResult();
   const material=job||snapshot.published.supportMaterial;
+  const selectedSource=sourceJobId||publishedSourceJobId;
+  const checked=shareSource&&(!job||job.id===selectedSource);
   const url=material?'/api/lesson-plan/'+(job?'source':'material')+'?id='+encodeURIComponent(material.id):'';
-  $('planPreview').innerHTML=material?'<div class="task resource-item"><input type="checkbox" aria-label="随本课时发布 '+esc(material.name)+'" title="向学生提供此材料" data-plan-share '+(shareSource?'checked':'')+'><span><b>'+esc(material.name)+'</b></span><span class="resource-actions"><button class="btn sm" data-material-preview="'+esc(url)+'">预览</button><a class="btn sm" href="'+esc(url)+'&amp;download=1">下载</a>'+(job?'<button class="btn sm danger" data-plan-delete="'+esc(job.id)+'">删除</button>':'')+'</span></div><small class="muted">向学生提供此材料</small>':'';
+  $('planPreview').innerHTML=material?'<div class="task resource-item"><input type="checkbox" aria-label="随本课时发布 '+esc(material.name)+'" title="向学生提供此材料" data-plan-share '+(checked?'checked':'')+'><span><b>'+esc(material.name)+'</b></span><span class="resource-actions"><button class="btn sm" data-material-preview="'+esc(url)+'">预览</button><a class="btn sm" href="'+esc(url)+'&amp;download=1">下载</a>'+(job?'<button class="btn sm danger" data-plan-delete="'+esc(job.id)+'">删除</button>':'')+'</span></div><small class="muted">向学生提供此材料</small>':'';
   document.querySelector('[data-plan-share]')?.addEventListener('change',event=>{shareSource=event.currentTarget.checked;sourceJobId=job?.id||sourceJobId;dirty=true;stash();$('planSaveStatus').textContent='未保存'});
   document.querySelector('[data-plan-delete]')?.addEventListener('click',async event=>{if(!confirm('删除这份教案吗？'))return;event.currentTarget.disabled=true;try{await api('/api/lesson-plan/source/'+encodeURIComponent(event.currentTarget.dataset.planDelete),{method:'DELETE'});job=null;sourceJobId=null;pendingJob=null;shareSource=false;dirty=true;stash();preview();toast('教案已删除')}catch(error){event.currentTarget.disabled=false;toast(error.message)}});
  }
- async function poll(){if(!$('planStatus'))return;try{job=(await api('/api/lesson-plan')).job;preview();if(busy)setTimeout(poll,2000)}catch(e){$('planStatus').textContent='读取失败：'+e.message;setTimeout(poll,4000)}}
+ async function poll(){if(!$('planStatus'))return;try{job=(await api('/api/lesson-plan')).job;preview();if(busy)setTimeout(poll,2000)}catch(e){$('planStatus').textContent='读取失败：'+e.message;if(e.status>=400&&e.status<500){setBusy(false);return}setTimeout(poll,4000)}}
  async function start(){
   if(busy)return;
   const lessonCount=Number($('planTotal').value);
@@ -166,7 +148,7 @@ async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async 
   if(dirty&&!confirm('解析成功后替换备课草稿？已发布信息不变。'))return;
   setBusy(true);$('planStatus').textContent='正在按'+lessonCount+'课时解析教案…';
   try{
-   const result=await api('/api/lesson-plan/analyze',{method:'POST',body:JSON.stringify({retryId:job.id,lessonCount})});pendingJob=result.id;sourceJobId=result.id;shareSource=true;dirty=true;stash();await poll();
+   const result=await api('/api/lesson-plan/analyze',{method:'POST',body:JSON.stringify({retryId:job.id,lessonCount})});pendingJob=result.id;stash();await poll();
   }catch(e){$('planStatus').textContent=e.message;setBusy(false)}
  }
  $('planAnalyze').onclick=start;
@@ -178,25 +160,29 @@ async function mount({s,api,esc,toast,refreshState,teacherId,prepareImage=async 
   plan.lessons.forEach(lesson=>{lesson.projectInfo.title=projectName});
   if(count<s.groupCount&&!confirm('减少小组将删除被移除小组的数据，是否继续？'))return;
   const button=$('saveProject');button.disabled=true;let groupChanged=false;
+  const sections=[$('planSource'),$('resourceSource'),$('projectCard')];
+  sections.forEach(section=>section.inert=true);
   try{
    const classroom=await api('/api/state');
    const brief=classroom.state?.taskBrief;
    const briefReviewed=!brief||!['situation','problem','conditions','output'].some(key=>brief[key])||confirm('确认数字、单位和限制条件与简明任务一致？');
    if(!briefReviewed)return;
    if(count!==s.groupCount){const result=await api('/api/groups/configure',{method:'POST',body:JSON.stringify({groupCount:count})});groupChanged=true;s.groupCount=count;}
-   const previousRevision=revision,publishBody={plan,selectedLesson:selected,revision,className:$('pcClass').value.trim(),reviewed:true,briefReviewed,sourceJobId,shareSource,resourceIds};
+   const publishBody={requestId:createRequestId(),plan,selectedLesson:selected,revision,className:$('pcClass').value.trim(),reviewed:true,briefReviewed,sourceJobId,shareSource,resourceIds};
    let saved;
    try{saved=await api('/api/lesson-plan/publish',{method:'POST',body:JSON.stringify(publishBody)})}
    catch(error){
     // The server may commit before a connection drops. Reconcile against the
     // authoritative snapshot so a successful publish is never shown as failed.
     if(error instanceof TypeError||/Failed to fetch|网络|连接/.test(error.message||'')){
-     try{const latest=await api('/api/lesson-plan'),published=latest.published||{},info=published.plan?.lessons?.[published.selectedLesson-1]?.projectInfo;if(published.revision>previousRevision&&published.selectedLesson===selected&&info?.title===projectName)saved=published}catch(_){}
+     try{const {published}=await api('/api/lesson-plan');if(published.requestId===publishBody.requestId)saved=published}catch(_){}
     }
     if(!saved)throw error;
    }
-   revision=saved.revision;publishedSourceJobId=saved.sourceJobId||sourceJobId||publishedSourceJobId;sourceJobId=null;dirty=false;stash();$('planSaveStatus').textContent='已发布第'+selected+'课时';$('planStatus').textContent='解析完成，已发布第'+selected+'课时';toast('项目配置已保存');await refreshState();if(projectName!==s.project)location.reload();
-  }catch(e){$('planSaveStatus').textContent=(groupChanged?'小组已更新，但项目保存失败：':'保存失败：')+e.message}finally{button.disabled=false}
+   snapshot.published=saved;revision=saved.revision;publishedSourceJobId=saved.sourceJobId||sourceJobId||publishedSourceJobId;sourceJobId=null;dirty=false;stash();$('planSaveStatus').textContent='已发布第'+selected+'课时';if(job?.status==='ready'&&publishedSourceJobId===job.id)$('planStatus').textContent='解析完成，已发布第'+selected+'课时';toast('项目配置已保存');
+   if(projectName!==s.project)location.reload();
+   else try{await refreshState()}catch{toast('配置已保存，刷新页面可查看最新状态')}
+  }catch(e){$('planSaveStatus').textContent=(groupChanged?'小组已更新，但项目保存失败：':'保存失败：')+e.message}finally{sections.forEach(section=>section.inert=false);button.disabled=false}
  };
  window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue=''}});
  paint();preview();renderResources();if(revision>0&&!dirty)$('planSaveStatus').textContent='已发布第'+selected+'课时';if(busy)setTimeout(poll,2000);

@@ -64,6 +64,30 @@ function acceptState(value){_stateEpoch++;_serverState=deepClone(value);_state=n
 function createRequestId(){if(globalThis.crypto?.randomUUID)return globalThis.crypto.randomUUID();const bytes=new Uint8Array(16);if(!globalThis.crypto?.getRandomValues)throw new Error('当前浏览器不支持安全随机数，请更换浏览器后重试');globalThis.crypto.getRandomValues(bytes);bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`}
 const scopeHeader=()=>_session.projectId&&!_preview?{'X-Maple-Scope':`${_session.projectId}:${_session.groupId||''}`}:{};
 async function api(path,options={}){if(path==='/api/stages/submit'&&options.body){const payload=JSON.parse(options.body);payload.operator=currentOperator();options.body=JSON.stringify(payload)}if(_preview&&(options.method||'GET')!=='GET')throw new Error('预览中可以试填，保存请返回模板设置。');if(path==='/api/hints'&&options.body){const payload=JSON.parse(options.body);payload.requestId??=createRequestId();options.body=JSON.stringify(payload)}const init={credentials:'same-origin',...options,headers:{'Content-Type':'application/json',...options.headers,...scopeHeader()}};const res=await fetch(path,init);const type=res.headers.get('content-type')||'';const data=type.includes('application/json')?await res.json():null;if(!res.ok){const error=new Error((data&&data.error)||`请求失败（${res.status}）`);error.code=data?.code;error.state=data?.state;error.status=res.status;throw error;}return data}
+// Keep the JSON body below 1 MiB even after base64 encoding.
+async function uploadFile(path,file,headers={}){
+ if(!file.size||file.size>10*1024*1024)throw new Error('文件为空或超过10MB');
+ let size=512*1024,uploadId;
+ for(let offset=0;offset<file.size;){
+  const part=file.slice(offset,offset+size);
+  const content=await new Promise((resolve,reject)=>{
+   const reader=new FileReader();
+   reader.onload=()=>resolve(reader.result.split(',')[1]);
+   reader.onerror=()=>reject(new Error('文件读取失败'));
+   reader.readAsDataURL(part);
+  });
+  try{
+   const result=await api(path,{method:'POST',headers,body:JSON.stringify({name:file.name,content,size:file.size,offset,uploadId})});
+   offset+=part.size;
+   if(offset===file.size)return result;
+   uploadId=result.uploadId;
+  }catch(error){
+   if(error.status!==413)throw error;
+   if(part.size<=64*1024)throw new Error('服务器拒绝上传（413），请检查上传大小限制');
+   size=Math.floor(part.size/2);
+  }
+ }
+}
 const canvasBlob=(canvas,type,quality)=>new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('照片压缩失败')),type,quality));
 async function compressEvidenceImage(file,maxEdge=1800,quality=.78,bypassSize=800*1024){
  if(!String(file.type).startsWith('image/'))return file;
@@ -449,7 +473,7 @@ function teacherInsightDashboard(s){
 function renderTeacherDashboard(){const s=load();if(!s.project){setRoot(shell('teacher','home',head('开始配置课堂',s.groupCount+'个小组访问空间已创建；项目内容尚未配置。','<a class="btn primary" href="project.html">创建项目</a>','教师总控端')+`<div class="grid cols-3">${metric('小组空间',s.groupCount+'组','来自初始化设置')}${metric('项目','未创建','配置后开放课堂阶段')}${metric('过程数据',s.events.length+'条','当前小组事件')}</div><section class="card mt16"><div class="empty"><h2>没有课堂项目</h2><p>请先填写班级、项目名称、数学主题和课程目标。平台不会自动填入示例项目。</p></div></section>`));return}setRoot(shell('teacher','home',head(`课堂教学总览 · ${esc(s.className||'未填写班级名称')}`,`项目：${esc(s.project||'尚未创建项目')} · ${s.groupCount}个小组 · 当前阶段：${stage(s.currentStage).full}`,`<button class="btn ${s.aiOpen?'green':'danger'}" id="aiToggle">${s.aiOpen?'关闭AI':'开放AI'}</button><a class="btn primary" href="stages.html">阶段控制</a><a class="btn" href="broadcast.html">广播提示</a>`,'教师总控端')+teacherMetrics()+`<div class="teacher-dashboard-grid mt16">${teacherGroupDashboard(s)}${teacherCommonDashboard(s)}</div>${teacherInsightDashboard(s)}`));document.querySelector('#aiToggle').onclick=async()=>{const x=deepClone(load());x.aiOpen=!x.aiOpen;audit(x,'教师',x.aiOpen?'开放AI':'暂停AI','全班');event(x,'teacher_control',x.aiOpen?'AI_ON':'AI_OFF','CLASS');if(!await save(x))return;toast(`AI已${x.aiOpen?'开放':'暂停'}`);setTimeout(renderTeacherDashboard,250)}}
 async function renderProject(){
  const s=load();setRoot(shell('teacher','project',head('项目支架配置','',`<a class="btn" href="template.html">从模板复制</a><a class="btn" href="scaffolds.html">分层支架</a><a class="btn" href="knowledge.html">知识库</a>`,'课前编排')+`<div class="project-layout"><div class="grid cols-2 project-material-grid"><section class="card" id="planSource"></section><section class="card" id="resourceSource"></section></div><section class="card" id="projectCard"><h2>项目基本信息</h2><div class="form-grid"><div class="field"><label for="pcClass">班级</label><input id="pcClass" readonly value="${esc(s.className)}"></div><div class="field"><label for="pcGroupCount">小组数量（1—20）</label><input id="pcGroupCount" readonly type="number" min="1" max="20" value="${s.groupCount}"></div><div class="field span-2"><label for="pcLesson">当前课时</label><select id="pcLesson"></select></div></div><div class="form-grid mt16" id="projectInfoFields"></div><div class="toolbar">${btn('保存项目配置','primary','saveProject')}<span id="planSaveStatus" role="status"></span></div></section></div>`));
- await window.MPT_PLAN.mount({s,api,esc,toast,refreshState,teacherId:_session.teacherId,prepareImage:compressEvidenceImage});window.MPT_CAMERA?.install();
+ await window.MPT_PLAN.mount({s,api,uploadFile,createRequestId,esc,toast,refreshState,teacherId:_session.teacherId,prepareImage:compressEvidenceImage});window.MPT_CAMERA?.install();
 }
 function renderTemplate(){const s=load();const templates=[{name:'微型项目',hours:'2—3课时',desc:'压缩阶段1/2，保留五阶段逻辑与阶段产出',note:'适合单一数学化或模型核验任务',model:'单轮模型核验',plan:'阶段1/2压缩，阶段3—5保留'},{name:'标准项目',hours:'5—7课时',desc:'五阶段完整实施，阶段3/4各至少1课时',note:'适合常规项目式学习课堂',model:'完整项目链',plan:'五阶段完整实施'},{name:'深度项目',hours:'8—12课时',desc:'阶段3/4允许多轮模型与证据迭代',note:'适合跨单元或实测项目',model:'多轮模型核验',plan:'阶段3/4允许多轮迭代'}];setRoot(shell('teacher','template',head('项目模板','模板只调整课时与阶段编排；小组数量、分层额度和项目内容仍由教师独立配置。','<a class="btn" href="project.html">返回项目配置</a>','课时弹性')+`<div class="grid cols-3">${templates.map(t=>`<section class="card"><h2>${t.name}</h2><div class="kpi-band"><span class="kpi"><b>${t.hours}</b></span><span class="kpi">${t.model}</span></div><p>${t.desc}</p><div class="toolbar"><button class="btn ${s.projectType===t.name?'green':'primary'}" data-template="${t.name}">${s.projectType===t.name?'当前模板':'应用模板'}</button></div></section>`).join('')}</div><section class="card mt16"><h2>五阶段共同骨架</h2>${stageStripTeacher(s)}</section>`));document.querySelectorAll('[data-template]').forEach(b=>b.onclick=async()=>{const x=deepClone(load()),selected=templates.find(t=>t.name===b.dataset.template);if(!selected)return;if(x.currentLesson){location.href='project.html?template='+encodeURIComponent(selected.name);return}x.projectType=selected.name;x.projectHours=selected.hours;x.teacherConfig.stages=selected.plan;audit(x,'教师','切换项目模板',selected.name);if(!await save(x))return;toast('已应用'+selected.name);setTimeout(renderTemplate,250)});}
 function formatBytes(value){const bytes=Number(value)||0;if(bytes<1024)return bytes+' B';if(bytes<1024*1024)return (bytes/1024).toFixed(1)+' KB';return (bytes/1024/1024).toFixed(bytes>=100*1024*1024?0:1)+' MB'}
@@ -476,7 +500,7 @@ async function renderKnowledge(refresh=false,generation=null){
   }else{root.innerHTML=content;root.insertAdjacentHTML('afterbegin','<p id="knowledgeCheckStatus" class="small muted" role="status"></p>')}
   document.querySelector('#knowledgeCheckStatus').textContent='最近检查：'+new Date(data.checkedAt).toLocaleTimeString()+' · '+(data.syncRunning?'正在依次处理资料':'当前没有资料正在处理');
   const input=document.querySelector('#knowledgeFile');
-  input.onchange=async()=>{const file=input.files[0];if(!file)return;if(file.size>10*1024*1024){toast('教师补充材料单个不能超过10MB');input.value='';return}try{input.disabled=true;await api('/api/files',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(file.name)},body:file});toast('材料已上传，请查看识别进度');renderKnowledge()}catch(error){toast(error.message);input.disabled=false}};
+  input.onchange=async()=>{const file=input.files[0];if(!file)return;if(file.size>10*1024*1024){toast('教师补充材料单个不能超过10MB');input.value='';return}try{input.disabled=true;await uploadFile('/api/files',file);toast('材料已上传，请查看识别进度');renderKnowledge()}catch(error){toast(error.message);input.disabled=false;input.value=''}};
   document.querySelector('#retryKnowledgeProcessing')?.addEventListener('click',async event=>{const button=event.currentTarget;button.disabled=true;try{const result=await api('/api/knowledge/retry',{method:'POST',body:'{}'});toast(result.message||'已开始重新识别未完成资料');renderKnowledge()}catch(error){toast(error.message);button.disabled=false}});
   document.querySelectorAll('[data-delete-knowledge-id]').forEach(button=>button.onclick=async()=>{if(!confirm('删除这份教师补充材料吗？'))return;try{await api('/api/files/'+encodeURIComponent(button.dataset.deleteKnowledgeId),{method:'DELETE'});toast('补充材料已删除');renderKnowledge()}catch(error){toast(error.message)}});
  }catch(error){
@@ -650,10 +674,32 @@ async function loadDesmos(){
  desmosLoader=(async()=>{const config=await api('/api/math-tools/config');if(!config.apiKey)throw new Error('尚未配置 Desmos API Key');if(window.Desmos&&!desmosConstructor(window.Desmos))delete window.Desmos;return new Promise((resolve,reject)=>{const script=document.createElement('script'),url=new URL('https://www.desmos.com/api/v1.12/calculator.js');url.searchParams.set('apiKey',config.apiKey);url.searchParams.set('lang','zh-CN');script.src=url.toString();const timeout=setTimeout(()=>{script.remove();reject(new Error('连接 Desmos 超时，请检查网络或域名授权'))},15000);script.onload=()=>{clearTimeout(timeout);desmosConstructor(window.Desmos)?resolve(window.Desmos):reject(new Error('Desmos SDK 未完整初始化，请刷新页面后重试'))};script.onerror=()=>{clearTimeout(timeout);reject(new Error('Desmos SDK 加载失败，请检查网络或域名授权'))};document.head.appendChild(script)})})();
  try{return await desmosLoader}catch(error){desmosLoader=null;throw error}
 }
+const evidenceUploads=new WeakMap();
 async function uploadEvidenceFiles(files,onProgress=()=>{}){
- const results=Array(files.length),workers=Math.min(2,files.length);let cursor=0,completed=0;
- const worker=async()=>{while(cursor<files.length){const index=cursor++;onProgress(`正在压缩 ${index+1}/${files.length}`);await new Promise(requestAnimationFrame);const file=await compressEvidenceImage(files[index]);if(file.size>10*1024*1024)throw new Error('压缩后的文件仍超过10MB：'+file.name);onProgress(`正在上传 ${completed+1}/${files.length}`);const uploaded=await api('/api/files',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(file.name)},body:file});results[index]={id:uploaded.file.id,name:uploaded.file.name,mime:file.type||'application/octet-stream',size:uploaded.file.size};completed++;onProgress(`已上传 ${completed}/${files.length}`)}};
- try{await Promise.all(Array.from({length:workers},worker));return results}catch(error){error.uploaded=results.filter(Boolean);throw error}
+ const results=Array(files.length);
+ let cursor=0,completed=0,failure;
+ const worker=async()=>{
+  while(!failure&&cursor<files.length){
+   const index=cursor++,original=files[index];
+   try{
+    let saved=evidenceUploads.get(original);
+    if(!saved){
+     onProgress('正在压缩 '+(index+1)+'/'+files.length);
+     const file=await compressEvidenceImage(original);
+     if(failure)return;
+     onProgress('正在上传 '+(completed+1)+'/'+files.length);
+     const {file:uploaded}=await uploadFile('/api/files',file);
+     saved={id:uploaded.id,name:uploaded.name,mime:uploaded.mime,size:uploaded.size};
+     evidenceUploads.set(original,saved);
+    }
+    results[index]=saved;
+    onProgress('已上传 '+(++completed)+'/'+files.length);
+   }catch(error){failure=error}
+  }
+ };
+ await Promise.all(Array.from({length:Math.min(2,files.length)},worker));
+ if(failure){failure.uploaded=results.filter(Boolean);throw failure}
+ return results;
 }
 function showDesmosError(container,error){const status=container.closest('.desmos-host')?.querySelector('.desmos-status');if(!status)return;status.hidden=false;status.classList.add('error');status.innerHTML='<b>数学工具暂时不可用</b><span>可以先列表试算，或上传纸笔草稿。</span>'}
 async function mountDesmos(container,state,tool='graph'){
@@ -676,7 +722,7 @@ async function createDesmosSwitcher(saved={}){
 function canvasSnapshot(container,tool){return new Promise((resolve,reject)=>{try{const bounds=container.getBoundingClientRect(),width=Math.max(640,Math.round(bounds.width)),height=Math.max(420,Math.round(bounds.height)),clone=container.cloneNode(true),styles=[...document.querySelectorAll('style')].map(node=>node.textContent).join('\n'),svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="width:${width}px;height:${height}px;background:white;overflow:hidden"><style>${styles.replaceAll('</style>','')}</style>${new XMLSerializer().serializeToString(clone)}</div></foreignObject></svg>`,url=URL.createObjectURL(new Blob([svg],{type:'image/svg+xml'})),image=new Image();image.onload=()=>{const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;const context=canvas.getContext('2d');context.fillStyle='#fff';context.fillRect(0,0,width,height);context.drawImage(image,0,0);URL.revokeObjectURL(url);canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('截图生成失败')),'image/png',.92)};image.onerror=()=>{URL.revokeObjectURL(url);reject(new Error(`${DESMOS_TOOLS[tool].label}截图生成失败`))};image.src=url}catch(error){reject(error)}})}
 function dataUrlBlob(data){const [header,payload]=String(data).split(','),match=header.match(/^data:([^;]+);base64$/);if(!match||!payload)throw new Error('Desmos 返回的截图格式无效');const binary=atob(payload),bytes=new Uint8Array(binary.length);for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);return new Blob([bytes],{type:match[1]})}
 async function captureDesmos(switcher){const calculator=switcher.calculator,container=switcher.container,options={width:Math.min(1600,Math.max(800,Math.round(container.clientWidth))),height:Math.min(1000,Math.max(500,Math.round(container.clientHeight))),targetPixelRatio:1};if(!calculator)throw new Error('数学工具尚未加载完成');if(typeof calculator.asyncScreenshot==='function')return new Promise((resolve,reject)=>calculator.asyncScreenshot(options,data=>{try{resolve(dataUrlBlob(data))}catch(error){reject(error)}}));if(typeof calculator.screenshot==='function'){const data=calculator.screenshot(options);if(data)return dataUrlBlob(data)}return canvasSnapshot(container,switcher.tool)}
-async function uploadMathScreenshot(switcher,purpose){const blob=await captureDesmos(switcher),stamp=new Date().toISOString().replace(/[.:]/g,'-'),name=`${purpose==='math-stage'?'阶段3模型检验':'数学工具'}-${DESMOS_TOOLS[switcher.tool].label}-${stamp}.png`,result=await api('/api/files',{method:'POST',headers:{'Content-Type':'image/png','X-File-Name':encodeURIComponent(name),'X-File-Purpose':purpose},body:blob});return {id:result.file.id,name:result.file.name,mime:'image/png',size:result.file.size,tool:switcher.tool,createdAt:result.file.uploadedAt||iso()}}
+async function uploadMathScreenshot(switcher,purpose){const blob=await captureDesmos(switcher),stamp=new Date().toISOString().replace(/[.:]/g,'-'),name=`${purpose==='math-stage'?'阶段3模型检验':'数学工具'}-${DESMOS_TOOLS[switcher.tool].label}-${stamp}.png`,result=await uploadFile('/api/files',new File([blob],name,{type:'image/png'}),{'X-File-Purpose':purpose});return {id:result.file.id,name:result.file.name,mime:'image/png',size:result.file.size,tool:switcher.tool,createdAt:result.file.uploadedAt||iso()}}
 function screenshotCards(items=[]){return items.length?`<div class="math-shot-grid">${items.map(item=>`<article class="math-shot"><img src="/api/files/${encodeURIComponent(item.id)}" alt="${esc(item.name)}" loading="lazy"><div><b>${esc(DESMOS_TOOLS[item.tool]?.label||item.name)}</b><small>${esc(new Date(item.createdAt||Date.now()).toLocaleString('zh-CN'))}</small></div><div class="math-shot-actions"><button class="btn sm" type="button" data-preview-shot="${item.id}" data-shot-name="${esc(item.name)}">预览</button><a class="btn sm" href="/api/files/${encodeURIComponent(item.id)}?download=1">下载</a><button class="btn sm danger" type="button" data-delete-shot="${item.id}">删除</button></div></article>`).join('')}</div>`:'<div class="empty math-shot-empty">尚未保存截图</div>'}
 function previewMathScreenshot(id,name){modal('预览截图',`<img class="math-shot-preview" src="/api/files/${encodeURIComponent(id)}" alt="${esc(name)}"><div class="toolbar"><a class="btn" href="/api/files/${encodeURIComponent(id)}?download=1">下载原图</a></div>`)}
 function wireScreenshotActions({items,onDelete}){document.querySelectorAll('[data-preview-shot]').forEach(button=>button.onclick=()=>previewMathScreenshot(button.dataset.previewShot,button.dataset.shotName));document.querySelectorAll('[data-delete-shot]').forEach(button=>button.onclick=async()=>{if(!confirm('删除这张截图吗？'))return;try{const result=await api('/api/files/'+encodeURIComponent(button.dataset.deleteShot),{method:'DELETE'});const index=items.findIndex(item=>item.id===button.dataset.deleteShot);if(index>=0)items.splice(index,1);await onDelete?.(result);toast('截图已删除')}catch(error){toast(error.message)}})}

@@ -37,21 +37,31 @@ const {chromium}=require('playwright');
   let state=(await (await context.request.get(base+'/api/state')).json()).state;
   assert.equal(state.thoughtHistory[0].mode,'photo');assert(state.thoughtHistory[0].fileId);
   const photo=await context.request.get(base+'/api/files/'+state.thoughtHistory[0].fileId);assert(photo.ok());assert.equal(photo.headers()['content-type'],'image/jpeg');assert.equal((await photo.body()).subarray(0,2).toString('hex'),'ffd8');
-  await page.goto(base+'/student/stage3-model.html');await page.locator('#modelReason').fill('补充纸笔方案');
+  await page.goto(base+'/student/stage3-model.html');await page.locator('[data-field-fold="modelReason"] > summary').click();await page.locator('#modelReason').fill('补充纸笔方案');
   await shoot('modelPhoto');await shoot('modelPhoto');assert.equal(await page.locator('#modelPhoto').evaluate(input=>input.files.length),2);
-  await page.locator('#saveModelNew').click();await page.locator('#saveModelNew').filter({hasText:'V3'}).waitFor();
+  // When one photo fails, retry only that file after its sibling has completed.
+  let requests=0;
+  await page.route('**/api/files',route=>{
+   requests++;
+   if(requests===2)return route.fulfill({status:503,json:{error:'模拟附件上传失败'}});
+   return route.continue();
+  });
+  await page.locator('#saveModelNew').click();
+  await page.getByText('模拟附件上传失败',{exact:true}).waitFor();
+  await page.locator('#saveModelNew').click();await page.locator('#saveModelNew').filter({hasText:'第3版'}).waitFor();
+  assert.equal(requests,3);await page.unroute('**/api/files');
   state=(await (await context.request.get(base+'/api/state')).json()).state;assert.equal(state.workspace.modelFiles.length,2);
   // Closing while camera permission/startup is pending must also release late streams.
   await page.evaluate(()=>{window.holdCamera=true});await page.locator('[data-open-camera]').click();
   await page.waitForFunction(()=>typeof window.releaseCamera==='function');await page.locator('[data-camera-close]').click();
   await page.evaluate(()=>{window.holdCamera=false;window.releaseCamera()});await page.waitForFunction(()=>window.cameraStreams.every(stream=>stream.getTracks().every(track=>track.readyState==='ended')));
   // Denied permission preserves inputs and offers both retry and the system camera.
-  await page.locator('#modelReason').fill('保留正在编辑的内容');await page.evaluate(()=>{window.denyCamera=true});await page.locator('[data-open-camera]').click();
+  await page.locator('[data-field-fold="modelReason"] > summary').click();await page.locator('#modelReason').fill('保留正在编辑的内容');await page.evaluate(()=>{window.denyCamera=true});await page.locator('[data-open-camera]').click();
   await page.getByText('相机未获授权，请允许相机权限后重试。').waitFor();await page.getByRole('button',{name:'重试',exact:true}).waitFor();
   await page.locator('[data-camera-close]').click();assert.equal(await page.locator('#modelReason').inputValue(),'保留正在编辑的内容');
-  await page.goto(base+'/student/stage4-evidence.html');await page.locator('#addEvidence').click();await shoot('newEvidenceFile');
-  await page.locator('#evidenceFileName').filter({hasText:'已选择 1 个附件'}).waitFor();await page.locator('#commitEvidence').click();await page.getByRole('heading',{name:'已有证据'}).waitFor();
-  await page.waitForFunction(()=>!document.querySelector('#commitEvidence'));
+  await page.goto(base+'/student/stage4-evidence.html');await page.locator('#newRecord').click();await shoot('recordFile');
+  assert.equal(await page.locator('#recordFile').evaluate(el=>el.files.length),1);
+  await page.locator('#saveRecord').click();await page.locator('[data-edit-record]').first().waitFor();
   state=(await (await context.request.get(base+'/api/state')).json()).state;assert.equal(state.evidence.length,1);assert(state.evidence[0].file.id);
   // File selection remains available alongside the camera; OCR is explicit.
   await page.goto(base+'/student/ai.html');await page.locator('#aiPrompt').fill('帮我们核对图中的单位');

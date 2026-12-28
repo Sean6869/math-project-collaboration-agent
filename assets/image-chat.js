@@ -4,7 +4,7 @@
  const close=()=>{dispose();dispose=()=>{}};
  const markup=files=>(files||[]).filter(file=>/^[A-Za-z0-9]+$/.test(file.id)).map(file=>`<a href="/api/files/${file.id}" target="_blank" rel="noopener"><img class="ai-attached-image" src="/api/files/${file.id}" alt="本组上传的图片" loading="lazy"></a>`).join('');
  function mount({api,modal,toast,upload,input}){
-  close();const picker=document.querySelector('#aiPhotos'),list=document.querySelector('#aiPhotoList'),recognize=document.querySelector('#recognizePhotos'),cache=new WeakMap();
+  close();const picker=document.querySelector('#aiPhotos'),list=document.querySelector('#aiPhotoList'),recognize=document.querySelector('#recognizePhotos');
   let previewUrls=[],busy=false;
   const release=()=>{previewUrls.forEach(URL.revokeObjectURL);previewUrls=[]};dispose=release;
   const draw=()=>{
@@ -14,7 +14,7 @@
   };
   const setBusy=value=>{busy=value;document.querySelectorAll('#aiPhotoTools button,#aiPhotoTools input').forEach(element=>element.disabled=value);recognize.disabled=value||!picker.files.length;draw()};
   picker.addEventListener('change',()=>{if(picker.files.length>3){const selection=new DataTransfer();[...picker.files].slice(0,3).forEach(file=>selection.items.add(file));picker.files=selection.files;toast('每次最多选择3张图片')}draw()});
-  const uploadImages=async()=>{const files=[...picker.files];if(files.length>3)throw Error('每次最多选择3张图片');const missing=files.filter(file=>!cache.has(file));if(missing.length){const saved=await upload(missing);saved.forEach((result,index)=>cache.set(missing[index],result.id))}return files.map(file=>cache.get(file))};
+  const uploadImages=async()=>{const files=[...picker.files];if(files.length>3)throw Error('每次最多选择3张图片');return (await upload(files)).map(file=>file.id)};
   recognize.onclick=async()=>{
    if(busy||!picker.files.length)return;setBusy(true);recognize.textContent='正在识别……';
    try{

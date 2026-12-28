@@ -30,6 +30,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import lesson_plans
+from upload_parts import read_upload
 import classroom
 import accounts
 import interdisciplinary
@@ -4143,12 +4144,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.json_response({"ok": True, "state": merged_state(1)})
 
     def upload(self, session: dict, body: dict) -> None:
-        name = Path(str(body.get("name", ""))).name[:180]
-        try:
-            raw = base64.b64decode(str(body.get("content", "")), validate=True)
-        except ValueError as exc:
-            raise ValueError("文件内容无效") from exc
-        self.store_upload(session, name, raw)
+        owner = (session["role"], session.get("teacherId"), session.get("groupId"))
+        purpose = self.headers.get("X-File-Purpose", "")
+        name, raw = read_upload(self, body, owner, data_project_id(), purpose, MAX_UPLOAD_BYTES)
+        if raw is not None:
+            self.store_upload(session, name, raw)
 
     def upload_binary(self, session: dict) -> None:
         try:

@@ -20,13 +20,16 @@ const {chromium}=require('playwright');
    assert.equal(sizes.length,3);assert(sizes.every(([w,h])=>w===sizes[0][0]&&h===sizes[0][1]&&h<=48),JSON.stringify({width,sizes}));
    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2));
   }
+  const firstRequest=page.waitForRequest('**/api/lesson-plan/resources');
   let rejected=0,interrupt=false;
   await page.route('**/api/lesson-plan/resources',route=>{
    if(route.request().postDataBuffer().length>400*1024){rejected++;return route.fulfill({status:413,body:'too large'})}
    if(interrupt&&route.request().postDataJSON().name==='材料1.pdf')return route.fulfill({status:503,body:'busy'});
    return route.continue();
   });
-  await upload.click();await page.waitForSelector('#resourceUpload:enabled');
+  await upload.click();await firstRequest;
+  assert(await page.locator('#saveProject').isDisabled());
+  await page.waitForSelector('#resourceUpload:enabled');assert(await page.locator('#saveProject').isEnabled());
   assert(rejected>0);assert.equal(await rows.count(),11);
   const id=await page.getByRole('checkbox',{name:'随本课时发布 材料3.pdf'}).getAttribute('data-resource');
   const download=await context.request.get(base+'/api/lesson-plan/material?id='+id);
@@ -46,6 +49,30 @@ const {chromium}=require('playwright');
   await camera.setFiles({name:'随拍.png',mimeType:'image/png',buffer:pixel});
   await upload.click();await page.waitForSelector('#resourceUpload:enabled');
   assert.equal(await rows.count(),16);
+  // The server saved the publication but its response never reached the page.
+  await page.route('**/api/lesson-plan/publish',async route=>{
+   const response=await route.fetch();assert(response.ok());await route.abort('failed');
+  });
+  await page.locator('#saveProject').click();await page.locator('#planSaveStatus').filter({hasText:'已发布'}).waitFor();
+  assert.equal((await (await context.request.get(base+'/api/lesson-plan')).json()).published.supportResources.length,16);
+  // A competing tab saved the same title and period. Its revision cannot confirm our own write.
+  await page.unroute('**/api/lesson-plan/publish');
+  await page.route('**/api/lesson-plan/publish',async route=>{
+   const body=route.request().postDataJSON();body.requestId='another-tab';
+   body.plan.lessons[0].projectInfo.projectSummary='另一页面提交的内容';
+   assert((await route.fetch({postData:body})).ok());await route.abort('failed');
+  });
+  await page.locator('#pc-projectSummary').fill('当前页面的修改');
+  await page.locator('#saveProject').click();
+  await page.locator('#planSaveStatus').filter({hasText:'保存失败'}).waitFor();
+  assert.equal(await page.locator('#pc-projectSummary').inputValue(),'当前页面的修改');
+  page.on('dialog',dialog=>dialog.accept());
+  await page.goto(base+'/teacher/knowledge.html');
+  const saved=page.waitForResponse(async r=>r.url().endsWith('/api/files')&&r.request().method()==='POST'&&r.status()===200);
+  await page.locator('#knowledgeFile').setInputFiles({name:'教学.md',mimeType:'text/markdown',buffer:Buffer.alloc(1200000,65)});
+  const knowledge=(await (await saved).json()).file;
+  assert.equal(knowledge.size,1200000);
+  assert.equal((await context.request.get(base+'/api/files/'+knowledge.id)).status(),200);
   console.log('PASS: 11 files, 413 recovery, byte equality, failed batch continuation, button sizing, camera and PDF');
  }finally{
   if(browser)await browser.close();
